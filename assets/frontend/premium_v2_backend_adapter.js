@@ -5172,6 +5172,26 @@
   async function importCompletedCharacterWorkbook(selectedPath = '') {
     const preview = await runCharacterWorkbookTask('character.workbook.import.preview', selectedPath ? {path:selectedPath} : {}, 'Checking Character Studio workbook');
     if (preview?.cancelled) return;
+    if (preview?.refresh_pending) {
+      const saved = await call('character.workbook.refresh.save', {
+        original_path:String(preview.original_path || ''),
+        default_path:String(preview.default_path || ''),
+        workbook_base64:String(preview.workbook_base64 || ''),
+        series:String(preview.series || ''),
+        exact_dialogue_rows_carried:Number(preview.exact_dialogue_rows_carried || 0),
+        gpt_assignments_carried:Number(preview.gpt_assignments_carried || 0),
+        new_or_changed_dialogue_rows_for_review:Number(preview.new_or_changed_dialogue_rows_for_review || 0),
+        unresolved_dialogue_passages:Number(preview.unresolved_dialogue_passages || 0),
+        dialogue_rows_reclassified_as_narration:Number(preview.dialogue_rows_reclassified_as_narration || 0),
+        proposed_narration_reclassifications:Number(preview.proposed_narration_reclassifications || 0),
+        character_register_entries_preserved:Number(preview.character_register_entries_preserved || 0),
+        chapter_count:Number(preview.chapter_count || 0),
+        passage_count:Number(preview.passage_count || 0)
+      });
+      if (saved?.cancelled) return;
+      if (!saved?.refreshed) throw new Error('The refreshed workbook was not saved. The original workbook remains unchanged.');
+      Object.assign(preview, saved);
+    }
     if (preview?.refreshed) {
       const retained = Number(preview.gpt_assignments_carried || 0);
       const reviewRows = Number(preview.new_or_changed_dialogue_rows_for_review || 0);
