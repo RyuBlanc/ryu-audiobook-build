@@ -6206,8 +6206,12 @@ class PremiumV2Bridge(QObject):
                 int(document.get("schema_version") or 0) == 2
                 and "segmentation changed after workbook export" in str(exc)
             ):
+                if progress:
+                    return self._character_workbook_refresh_after_segmentation(
+                        project, document, selected_path, progress_callback=progress
+                    )
                 return self._character_workbook_refresh_after_segmentation(
-                    project, document, selected_path, progress_callback=progress
+                    project, document, selected_path
                 )
             raise
         if progress:
