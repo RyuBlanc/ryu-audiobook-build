@@ -580,6 +580,12 @@ class CharacterWorkbookImportTransactionTests(unittest.TestCase):
                 _character_workbook_refresh_after_segmentation = (
                     host.PremiumV2Bridge._character_workbook_refresh_after_segmentation
                 )
+                _character_workbook_refresh_save = host.PremiumV2Bridge._character_workbook_refresh_save
+
+                def __init__(self):
+                    self._character_workbook_task_lock = threading.RLock()
+                    self._character_workbook_tasks = {}
+
                 def _character_workbook_book_snapshot(self, _project):
                     return state, "Silver Archive", book_chapters
                 def _character_library_bootstrap(self):
@@ -595,13 +601,21 @@ class CharacterWorkbookImportTransactionTests(unittest.TestCase):
             with (
                 patch.object(host, "list_reusable_characters", return_value=[]),
                 patch.object(host, "refresh_complete_book_character_workbook_bytes", side_effect=capture_refresh_metadata),
-                patch.object(host.QFileDialog, "getSaveFileName", return_value=(str(refreshed_path), "")),
             ):
                 result = bridge._character_workbook_refresh_after_segmentation(
                     project, {"schema_version": 2, "characters": [], "source_correction_history": []}, str(original)
                 )
-            self.assertTrue(result["refreshed"])
+            self.assertTrue(result["refresh_pending"])
             self.assertEqual(captured["source_correction_history"], history)
+            bridge._character_workbook_tasks["refresh-task"] = {
+                "state": "completed", "result": result,
+            }
+            with patch.object(
+                host.QFileDialog, "getSaveFileName",
+                return_value=(str(refreshed_path), "Excel Workbook (*.xlsx)"),
+            ):
+                saved = bridge._character_workbook_refresh_save({"task_id": "refresh-task"})
+            self.assertTrue(saved["refreshed"])
             self.assertEqual(refreshed_path.read_bytes(), b"refreshed workbook bytes")
 
     def test_import_preview_routes_segmentation_mismatch_to_safe_workbook_refresh(self):
