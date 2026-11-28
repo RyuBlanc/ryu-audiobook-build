@@ -2263,6 +2263,91 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
                 for issue in plan["issues"]
             ))
 
+    def test_refreshed_real_complete_book_xlsx_skips_changed_chapter_and_keeps_verified_speakers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, chapters, passages, document = self._complete_book_fixture(Path(tmp))
+            document["characters"] = [
+                {
+                    "full_name": "Mira", "aliases": ["Captain Mira"], "version": "",
+                    "notes": "Confirmed in the unchanged chapter.", "included_in_book": True,
+                },
+                {
+                    "full_name": "Ren", "aliases": ["The Silver Knight"], "version": "",
+                    "notes": "Confirmed only in the chapter that later changes.", "included_in_book": True,
+                },
+            ]
+            for row in document["dialogue_rows"]:
+                if row["Passage ID"] == "p1-dialogue":
+                    row["GPT Assigned Character"] = "Mira"
+                    row["GPT Confidence (0–1)"] = "0.97"
+                elif row["Passage ID"] == "p2-dialogue":
+                    row["GPT Assigned Character"] = "Ren"
+                    row["GPT Confidence (0–1)"] = "0.96"
+
+            metadata = {
+                "project_title": document["info"]["Book Title"],
+                "series_name": document["info"]["Series Name"],
+                "author": document["info"]["Author"],
+                "publisher": document["info"]["Publisher"],
+                "language": document["info"]["Language"],
+                "genre": document["info"]["Genre"],
+                "year": document["info"]["Publication Year"],
+                "series_volume": document["info"]["Series Volume"],
+                "series_character_reference": document["series_character_reference"],
+            }
+            workbook_bytes, _summary = refresh_complete_book_character_workbook_bytes(
+                document, metadata=metadata, chapters=chapters, passages=passages,
+            )
+            completed_path = Path(tmp) / "gpt-completed-real-workbook.xlsx"
+            completed_path.write_bytes(workbook_bytes)
+            completed_document = read_character_workbook(completed_path)
+
+            self.assertEqual(
+                {
+                    row["Passage ID"]: row["GPT Assigned Character"]
+                    for row in completed_document["dialogue_rows"]
+                    if row["Passage ID"] in {"p1-dialogue", "p2-dialogue"}
+                },
+                {"p1-dialogue": "Mira", "p2-dialogue": "Ren"},
+            )
+
+            active_chapters = [dict(row) for row in chapters]
+            active_chapters[1] = {
+                **active_chapters[1],
+                "text": active_chapters[1]["text"] + "\nRen looked away.",
+                "chapter_revision": "revision-002-changed",
+            }
+            plan = plan_complete_book_character_workbook_import(
+                completed_document,
+                series="Silver Archive",
+                book_title="The Silver Archive",
+                registry_rows=[],
+                project_characters=[],
+                current_chapters=active_chapters,
+            )
+
+            self.assertFalse(plan["ready"])
+            self.assertTrue(plan["partial_ready"])
+            self.assertEqual(
+                [(row["chapter_id"], row["speaker"]) for row in plan["assignments"]],
+                [("chapter-001", "Mira")],
+            )
+            self.assertEqual(
+                [row["canonical_name"] for row in plan["characters"]],
+                ["Mira"],
+            )
+            skipped = next(
+                row for row in plan["chapter_assignments"] if row["chapter_id"] == "chapter-002"
+            )
+            self.assertFalse(skipped["source_verified"])
+            self.assertEqual(skipped["assignments"], [])
+            self.assertTrue(any(
+                "Chapter 2" in issue
+                and "complete source text changed" in issue
+                and "excluded" in issue
+                for issue in plan["issues"]
+            ))
+
     def test_complete_book_import_rebases_revision_token_only_when_full_source_is_identical(self):
         with tempfile.TemporaryDirectory() as tmp:
             _path, chapters, _passages, document = self._complete_book_fixture(Path(tmp))
