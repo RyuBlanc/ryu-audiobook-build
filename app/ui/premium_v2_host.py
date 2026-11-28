@@ -5763,7 +5763,7 @@ class PremiumV2Bridge(QObject):
             "series": series,
         }
 
-    def _character_workbook_import_plan(self, project, document: dict[str, Any]):
+    def _character_workbook_import_plan(self, project, document: dict[str, Any], progress_callback=None):
         info = document.get("info") or {}
         if int(document.get("schema_version") or 0) == 2:
             state, series, chapters = self._character_workbook_book_snapshot(project)
@@ -5775,6 +5775,7 @@ class PremiumV2Bridge(QObject):
                 current_chapters=chapters,
                 deleted_registry_rows=list_reusable_deleted_characters(),
                 book_title=str(getattr(project, "title", "") or ""),
+                progress_callback=progress_callback,
             )
             first_chapter = next(iter(project.chapters), None)
             return state, series, first_chapter, plan
@@ -6094,10 +6095,14 @@ class PremiumV2Bridge(QObject):
     def _character_workbook_import_preview(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Select or revalidate a GPT workbook without changing saved data."""
         requested_path = str(payload.get("path") or "").strip() if isinstance(payload, dict) else ""
+        initial_selection = bool(payload.get("_initial_selection")) if isinstance(payload, dict) else False
+        progress = payload.get("_progress_callback") if isinstance(payload, dict) and callable(payload.get("_progress_callback")) else None
+        if progress:
+            progress(4, "Reading workbook", "Opening the selected .xlsx file and validating its sheets and references.")
         if requested_path:
             candidate = Path(requested_path).expanduser()
             recorded_path = str(getattr(self, "_character_workbook_review_path", "") or "")
-            if not recorded_path or candidate.resolve() != Path(recorded_path).resolve():
+            if not initial_selection and (not recorded_path or candidate.resolve() != Path(recorded_path).resolve()):
                 raise ValueError("This workbook was not the file selected in the active review. Select it again from the file picker.")
             if not candidate.is_file() or candidate.suffix.casefold() != ".xlsx":
                 raise ValueError("The previously selected Character Studio workbook is no longer available. Select the completed .xlsx file again.")
@@ -6110,8 +6115,10 @@ class PremiumV2Bridge(QObject):
             if not selected_path:
                 return {"cancelled": True}
         document = read_character_workbook(selected_path)
+        if progress:
+            progress(12, "Workbook read", "%s passage rows and %s Character Register entries were read." % (len(document.get("dialogue_rows") or []), len(document.get("characters") or [])))
         project = self._active_project()
-        if requested_path:
+        if requested_path and not initial_selection:
             if document.get("sha256") != getattr(self, "_character_workbook_review_sha256", None):
                 raise ValueError("The selected workbook changed after the review began. Select it again and review the latest contents.")
             active_project_folder = getattr(project, "folder", None)
@@ -6128,7 +6135,9 @@ class PremiumV2Bridge(QObject):
             str(Path(active_project_folder).resolve()) if active_project_folder else ""
         )
         try:
-            state, series, chapter, plan = self._character_workbook_import_plan(project, document)
+            if progress:
+                progress(18, "Loading active book", "Reading current chapters, source text, passage boundaries and saved speaker assignments.")
+            state, series, chapter, plan = self._character_workbook_import_plan(project, document, progress_callback=progress)
         except ValueError as exc:
             if (
                 int(document.get("schema_version") or 0) == 2
@@ -6138,6 +6147,8 @@ class PremiumV2Bridge(QObject):
                     project, document, selected_path
                 )
             raise
+        if progress:
+            progress(86, "Preparing speaker review", "Grouping source-matched rows, preserved assignments and unresolved passages for review.")
         assignment_diagnostics = character_workbook_assignment_diagnostics(document, plan)
         if not plan["ready"]:
             if int(document.get("schema_version") or 0) == 2:
@@ -6193,10 +6204,15 @@ class PremiumV2Bridge(QObject):
             ]
             review_issues = [str(value) for value in (plan.get("issues") or [])]
             review_items = []
+            reviewed_passage_count = 0
+            total_review_passages = sum(len(row.get("current_passages") or []) for row in review_chapters)
             for active in review_chapters:
                 source_text = str(active.get("text") or "")
                 saved_rows = [row for row in (active.get("current_assignments") or []) if isinstance(row, dict)]
                 for passage in (active.get("current_passages") or []):
+                    reviewed_passage_count += 1
+                    if progress and (reviewed_passage_count == total_review_passages or reviewed_passage_count % 100 == 0):
+                        progress(86 + int(12 * reviewed_passage_count / max(1, total_review_passages)), "Preparing passage review", "Checked %s of %s current passages." % (reviewed_passage_count, total_review_passages))
                     if not isinstance(passage, dict):
                         continue
                     passage_id = str(passage.get("passage_id") or "").strip()
@@ -6568,6 +6584,8 @@ class PremiumV2Bridge(QObject):
                     "plan_sha256": character_workbook_plan_fingerprint(plan),
                     "partial_allowed": True,
                 }
+            if progress:
+                progress(99, "Review ready", "%s exact saved assignments are preserved; %s new assignment writes are available." % (assignment_diagnostics.get("existing_saved_assignments_preserved", 0), assignment_diagnostics.get("verified_dialogue_assignments", 0)))
             return {
                 "cancelled": False, "ready": False,
                 "partial_ready": bool(plan.get("partial_ready")),
@@ -6659,6 +6677,8 @@ class PremiumV2Bridge(QObject):
                     if not is_narrator_only_assignment(assignment)
                 ),
             }]
+        if progress:
+            progress(99, "Import preview ready", "Source, identity, assignment and confidence checks completed. Waiting for your confirmation.")
         return {
             "cancelled": False, "ready": True, "token": token,
             "path": str(Path(selected_path).expanduser().resolve()),
@@ -6694,6 +6714,7 @@ class PremiumV2Bridge(QObject):
     def _character_workbook_import_commit(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Commit the previewed workbook into the series registry, project cast and passage assignments."""
         with self._character_review_state_lock:
+            progress = payload.get("_progress_callback") if callable(payload.get("_progress_callback")) else None
             token = str(payload.get("token") or "").strip()
             sessions = getattr(self, "_character_workbook_import_sessions", {})
             session = sessions.pop(token, None) if isinstance(sessions, dict) else None
@@ -6706,7 +6727,9 @@ class PremiumV2Bridge(QObject):
             document = read_character_workbook(path)
             if document["sha256"] != session.get("sha256"):
                 raise ValueError("The workbook changed after preview. Import it again to review the latest contents.")
-            state, series, chapter, plan = self._character_workbook_import_plan(project, document)
+            if progress:
+                progress(18, "Revalidating import plan", "Rechecking the saved Character Library, cast, voice links and exact passage mappings.")
+            state, series, chapter, plan = self._character_workbook_import_plan(project, document, progress_callback=progress)
             if not plan["ready"] and not (
                 payload.get("allow_partial") is True
                 and session.get("partial_allowed") is True
@@ -6723,6 +6746,8 @@ class PremiumV2Bridge(QObject):
                     "Review the updated merge plan before importing."
                 )
 
+            if progress:
+                progress(72, "Preparing safe commit", "The plan is unchanged. Creating rollback snapshots before writing identities or assignments.")
             library_path = Path(reusable_character_library_path())
             backup_paths = [
                 library_path, Path(project.folder) / "project.json",
@@ -6759,6 +6784,8 @@ class PremiumV2Bridge(QObject):
                     raise
 
             try:
+                if progress:
+                    progress(80, "Updating Character Library", "Merging verified identities and aliases while retaining existing voice-profile links.")
                 merged_library = merge_imported_character_records(series, plan["characters"], path=library_path)
                 cast = [dict(row) for row in (state.get("characters") or []) if isinstance(row, dict)]
                 default_series = self._project_series_name(project, state)
@@ -7133,6 +7160,8 @@ class PremiumV2Bridge(QObject):
                         ]
                     assignments_by_chapter[chapter_id] = remaining
 
+                if progress:
+                    progress(92, "Saving passage assignments", "Applying only verified new assignments and source corrections; protected manual assignments remain unchanged.")
                 for chapter_id, chapter_assignments in assignments_by_chapter.items():
                     target_chapter = active_chapters[chapter_id]
                     target_chapter.dialogue_assignments = sorted(
@@ -7141,6 +7170,8 @@ class PremiumV2Bridge(QObject):
                     )
                 state["characters"] = cast
                 state["modified_at"] = self._now()
+                if progress:
+                    progress(97, "Persisting import", "Writing the updated book and Character Library state with rollback protection.")
                 project.save()
                 save_state(project.folder, state)
             except Exception:
@@ -7184,6 +7215,7 @@ class PremiumV2Bridge(QObject):
                         if str(name or "").strip()
                     )
                 ),
+                "existing_assignments_preserved": len(plan.get("preserved_assignments") or []),
                 "narration_reclassifications": len(plan.get("passage_reclassifications") or []),
                 "saved_assignments_replaced": len(plan.get("superseded_assignments") or []),
                 "text_corrections_applied": text_corrections_applied,
