@@ -6195,7 +6195,12 @@ class PremiumV2Bridge(QObject):
         try:
             if progress:
                 progress(18, "Loading active book", "Reading current chapters, source text, passage boundaries and saved speaker assignments.")
-            state, series, chapter, plan = self._character_workbook_import_plan(project, document, progress_callback=progress)
+            if progress:
+                state, series, chapter, plan = self._character_workbook_import_plan(
+                    project, document, progress_callback=progress
+                )
+            else:
+                state, series, chapter, plan = self._character_workbook_import_plan(project, document)
         except ValueError as exc:
             if (
                 int(document.get("schema_version") or 0) == 2
@@ -6790,7 +6795,12 @@ class PremiumV2Bridge(QObject):
             if progress:
                 progress(12, "Workbook unchanged", "Workbook SHA-256 matches the reviewed file. Verifying the latest identity and source mappings.")
                 progress(18, "Revalidating import plan", "Rechecking the saved Character Library, cast, voice links and exact passage mappings.")
-            state, series, chapter, plan = self._character_workbook_import_plan(project, document, progress_callback=progress)
+            if progress:
+                state, series, chapter, plan = self._character_workbook_import_plan(
+                    project, document, progress_callback=progress
+                )
+            else:
+                state, series, chapter, plan = self._character_workbook_import_plan(project, document)
             if not plan["ready"] and not (
                 payload.get("allow_partial") is True
                 and session.get("partial_allowed") is True
