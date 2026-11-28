@@ -625,6 +625,7 @@ class PremiumV2Bridge(QObject):
                 "character.workbook.import.preview": self._character_workbook_import_preview_start,
                 "character.workbook.import.commit": self._character_workbook_import_commit_start,
                 "character.workbook.import.task.get": self._character_workbook_import_task_get,
+                "character.workbook.refresh.save": self._character_workbook_refresh_save,
                 "character_library.list": self._character_library_list,
                 "character_library.deleted.list": self._character_library_deleted_list,
                 "character_library.restore": self._character_library_restore,
@@ -5803,9 +5804,12 @@ class PremiumV2Bridge(QObject):
         return state, series, chapter, plan
 
     def _character_workbook_refresh_after_segmentation(
-        self, project, document: dict[str, Any], selected_path: str
+        self, project, document: dict[str, Any], selected_path: str, progress_callback=None
     ) -> dict[str, Any]:
-        """Save a refreshed workbook while retaining only exact unchanged GPT assignments."""
+        """Prepare a refreshed workbook in a worker; the GUI thread owns the Save dialog."""
+        progress = progress_callback if callable(progress_callback) else None
+        if progress:
+            progress(22, "Refreshing source passages", "Building a fresh workbook from the current book while retaining only exact unchanged GPT assignments.")
         state, series, book_chapters = self._character_workbook_book_snapshot(project)
         self._character_library_bootstrap()
         series_character_reference = [
@@ -5867,14 +5871,41 @@ class PremiumV2Bridge(QObject):
             chapters=book_chapters,
             passages=export_rows,
         )
+        if progress:
+            progress(96, "Refreshed workbook ready", "The original GPT workbook remains unchanged. Waiting to save a separate refreshed copy.")
 
-        original = Path(selected_path).expanduser()
-        default_name = "%s_Refreshed.xlsx" % original.stem
-        default_path = original.with_name(default_name)
+        original = Path(selected_path).expanduser().resolve()
+        default_path = original.with_name("%s_Refreshed.xlsx" % original.stem)
+        return {
+            "cancelled": False,
+            "refresh_pending": True,
+            "original_path": str(original),
+            "default_path": str(default_path),
+            "workbook_base64": base64.b64encode(workbook_bytes).decode("ascii"),
+            "series": series,
+            **summary,
+        }
+
+    def _character_workbook_refresh_save(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Save a worker-prepared refreshed workbook using a GUI-thread file dialog."""
+        original_text = str((payload or {}).get("original_path") or "").strip()
+        encoded = str((payload or {}).get("workbook_base64") or "").strip()
+        if not original_text or not encoded:
+            raise ValueError("The refreshed workbook data or original path is missing. Repeat the workbook check.")
+        original = Path(original_text).expanduser()
+        if original.suffix.casefold() != ".xlsx" or not original.is_file():
+            raise ValueError("The original GPT workbook is no longer available. Select it again.")
+        try:
+            workbook_bytes = base64.b64decode(encoded.encode("ascii"), validate=True)
+        except (ValueError, binascii.Error, UnicodeEncodeError) as exc:
+            raise ValueError("The refreshed workbook data is invalid. The original workbook was not modified.") from exc
+        if not workbook_bytes or len(workbook_bytes) > 25 * 1024 * 1024:
+            raise ValueError("The refreshed workbook exceeds the supported 25 MB limit.")
+        default_path = str((payload or {}).get("default_path") or original.with_name(original.stem + "_Refreshed.xlsx"))
         destination_text, _ = QFileDialog.getSaveFileName(
             self._character_workbook_dialog_parent(),
             "Save Refreshed Complete-Book Character Workbook",
-            str(default_path),
+            default_path,
             "Excel Workbook (*.xlsx)",
             options=QFileDialog.Option.DontUseNativeDialog,
         )
@@ -5909,11 +5940,19 @@ class PremiumV2Bridge(QObject):
             Path(temporary).unlink(missing_ok=True)
             raise
         return {
-            "cancelled": False,
-            "refreshed": True,
+            "cancelled": False, "refreshed": True,
             "path": str(destination.resolve()),
-            "series": series,
-            **summary,
+            "series": str((payload or {}).get("series") or ""),
+            **{
+                key: (payload or {}).get(key)
+                for key in (
+                    "exact_dialogue_rows_carried", "gpt_assignments_carried",
+                    "new_or_changed_dialogue_rows_for_review", "unresolved_dialogue_passages",
+                    "dialogue_rows_reclassified_as_narration",
+                    "proposed_narration_reclassifications",
+                    "character_register_entries_preserved", "chapter_count", "passage_count",
+                )
+            },
         }
 
     def _queue_character_workbook_task(self, task_type: str, title: str, description: str, worker):
@@ -6144,7 +6183,7 @@ class PremiumV2Bridge(QObject):
                 and "segmentation changed after workbook export" in str(exc)
             ):
                 return self._character_workbook_refresh_after_segmentation(
-                    project, document, selected_path
+                    project, document, selected_path, progress_callback=progress
                 )
             raise
         if progress:
