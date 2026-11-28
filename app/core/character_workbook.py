@@ -1681,6 +1681,7 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         return matches[0] if len(matches) == 1 else None
 
     assignments, seen = [], set()
+    preserved_assignments = []
     superseded_assignments = {}
     workbook_rows = [row for row in (document.get("dialogue_rows") or []) if isinstance(row, dict)]
     workbook_row_by_id = {}
@@ -2620,6 +2621,16 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         manual_saved_speakers = []
         outsourced_speakers_to_add = []
         if old_names and not unresolved_old_names and old_keys == incoming_keys and old_mode == multi_mode:
+            # The current passage already carries this exact, verified identity set.
+            # Preserve it without writing over it, but surface it as retained work.
+            preserved_assignments.append({
+                "passage_id": pid, "chapter_id": _clean(chapter_id),
+                "start": start, "end": end,
+                "text": str(current.get("text") or ""),
+                "speakers": list(canonical_speakers),
+                "source": old_source or "manual",
+                "protected": old_source not in {"ai", "outsourced"},
+            })
             continue
         if old_names:
             if (
@@ -2706,15 +2717,17 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
     partial_summary = {
         "characters": len(planned),
         "dialogue_assignments": dialogue_assignment_count,
+        "existing_assignments_preserved": len(preserved_assignments),
         "narration_reclassifications": len(passage_reclassifications),
         "stale_assignments_to_retire": len(superseded_assignments),
         "text_corrections": len(text_corrections),
         "passage_reclassifications": len(passage_reclassifications),
         "skipped_issues": len(unique_issues),
     }
-    # A partial import must include a source-verified speaker assignment or
-    # Narration classification. Character Register entries alone are never enough.
-    partial_ready = bool(assignments)
+    # Existing exact saved attributions are valid retained work. Allow an
+    # explicitly partial import to reconcile the verified Character Register
+    # while preserving those unchanged assignments byte-for-byte.
+    partial_ready = bool(assignments or preserved_assignments or passage_reclassifications)
     return {
         "ready": not unique_issues,
         "partial_ready": partial_ready,
@@ -2722,6 +2735,7 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         "issues": unique_issues,
         "characters": planned,
         "assignments": assignments,
+        "preserved_assignments": preserved_assignments,
         "superseded_assignments": list(superseded_assignments.values()),
         "passage_rebases": passage_rebases,
         "passage_mappings": passage_mappings,
@@ -2732,6 +2746,7 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
             "new_characters": sum(x["action"] == "create" for x in planned),
             "aliases_to_merge": sum(len(x.get("aliases_to_add", [])) for x in planned),
             "dialogue_assignments": dialogue_assignment_count,
+            "existing_assignments_preserved": len(preserved_assignments),
             "narration_reclassifications": len(passage_reclassifications),
             "third_person_assignments": sum(
                 1 for row in assignments
@@ -2845,6 +2860,7 @@ def plan_complete_book_character_workbook_import(
         for chapter_id in source_compatible_chapter_ids
     )
     chapter_plans, issues = [], []
+    preserved_assignments = []
     superseded_assignments = []
     passage_rebases = []
     passage_mappings = []
@@ -2937,6 +2953,11 @@ def plan_complete_book_character_workbook_import(
         elif identity_plan_json != identity_json:
             issues.append("The character merge plan changed between chapters. Resolve the series identity conflict before importing.")
         issues.extend(plan.get("issues") or [])
+        for preserved in plan.get("preserved_assignments") or []:
+            item = dict(preserved)
+            item["chapter_id"] = chapter_id
+            item["chapter_number"] = active_number
+            preserved_assignments.append(item)
         for mapping in plan.get("passage_mappings") or []:
             item = dict(mapping)
             item["chapter_number"] = active_number
@@ -2983,6 +3004,7 @@ def plan_complete_book_character_workbook_import(
     )
     if identity_plan_conflict:
         identity_plan = []
+        preserved_assignments = []
         superseded_assignments = []
         for chapter in chapter_plans:
             chapter["assignments"] = []
@@ -3037,20 +3059,22 @@ def plan_complete_book_character_workbook_import(
     partial_summary = {
         "characters": len(identity_plan),
         "dialogue_assignments": dialogue_assignment_count,
+        "existing_assignments_preserved": len(preserved_assignments),
         "narration_reclassifications": len(passage_reclassifications),
         "stale_assignments_to_retire": len(superseded_assignments),
         "text_corrections": len(text_corrections),
         "passage_reclassifications": len(passage_reclassifications),
         "skipped_issues": len(issues),
     }
-    # Do not offer a partial commit that only adds Character Register rows or
-    # source corrections while the dialogue assignments remain unresolved.
-    partial_ready = bool(assignments)
+    # Exact existing saved attributions count as retained verified work. This
+    # allows safe identity/alias reconciliation without rewriting those passages.
+    partial_ready = bool(assignments or preserved_assignments or passage_reclassifications)
     summary = {
         "matched_characters": sum(row.get("action") == "merge" for row in identity_plan),
         "new_characters": sum(row.get("action") == "create" for row in identity_plan),
         "aliases_to_merge": sum(len(row.get("aliases_to_add") or []) for row in identity_plan),
         "dialogue_assignments": dialogue_assignment_count,
+        "existing_assignments_preserved": len(preserved_assignments),
         "narration_reclassifications": len(passage_reclassifications),
         "characters_in_register": len(identity_plan),
         "chapters": len(chapter_plans),
@@ -3074,6 +3098,7 @@ def plan_complete_book_character_workbook_import(
         "chapter_assignments": chapter_plans,
         "characters": identity_plan,
         "assignments": assignments,
+        "preserved_assignments": preserved_assignments,
         "superseded_assignments": superseded_assignments,
         "passage_rebases": passage_rebases,
         "passage_mappings": passage_mappings,
@@ -3152,6 +3177,8 @@ def character_workbook_assignment_diagnostics(document: dict, plan: dict | None 
         "speaker_rows_exactly_mapped": len(mapped_speaker_rows),
         "speaker_rows_unmapped": max(0, len(speaker_rows) - len(mapped_speaker_rows)),
         "verified_dialogue_assignments": len(assignments),
+        "existing_saved_assignments_preserved": len(plan.get("preserved_assignments") or []),
+        "verified_speaker_attributions_total": len(assignments) + len(plan.get("preserved_assignments") or []),
         "third_person_assignments": sum(
             1 for row in assignments
             if any(_key(name) == "third person" for name in row.get("speakers", []))
@@ -3168,7 +3195,7 @@ def character_workbook_plan_fingerprint(plan: dict) -> str:
         raise ValueError("A valid character workbook plan is required.")
     reviewed = {
         key: plan.get(key)
-        for key in ("ready", "partial_ready", "partial_summary", "issues", "scope", "book_revision", "chapters", "chapter_assignments", "characters", "assignments", "superseded_assignments", "passage_rebases", "passage_mappings", "passage_reclassifications", "text_corrections", "summary")
+        for key in ("ready", "partial_ready", "partial_summary", "issues", "scope", "book_revision", "chapters", "chapter_assignments", "characters", "assignments", "preserved_assignments", "superseded_assignments", "passage_rebases", "passage_mappings", "passage_reclassifications", "text_corrections", "summary")
     }
     try:
         encoded = json.dumps(
