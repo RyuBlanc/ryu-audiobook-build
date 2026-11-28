@@ -2768,7 +2768,7 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
 
 def plan_complete_book_character_workbook_import(
     document, *, series, registry_rows, project_characters, current_chapters,
-    deleted_registry_rows=None, book_title="",
+    deleted_registry_rows=None, book_title="", progress_callback=None,
 ):
     """Preflight all chapter revisions, identity merges and assignments as one book plan."""
     info = document.get("info") or {}
@@ -2868,7 +2868,14 @@ def plan_complete_book_character_workbook_import(
     text_corrections = []
     identity_plan_json = None
     identity_plan = []
-    for reference in sorted(references, key=lambda item: (int(item["chapter_number"]), item["chapter_id"])):
+    ordered_references = sorted(references, key=lambda item: (int(item["chapter_number"]), item["chapter_id"]))
+    for reference_index, reference in enumerate(ordered_references, start=1):
+        if callable(progress_callback):
+            progress_callback(
+                20 + int(60 * (reference_index - 1) / max(1, len(ordered_references))),
+                "Checking chapter %s of %s" % (reference_index, len(ordered_references)),
+                "Verifying the complete source text, stable chapter identity and exact speaker passages for Chapter %s." % reference.get("chapter_number"),
+            )
         chapter_id = _clean(reference.get("chapter_id"))
         active = current_by_id[chapter_id]
         if chapter_id in chapter_source_issues:
@@ -3002,6 +3009,8 @@ def plan_complete_book_character_workbook_import(
         "character merge plan changed between chapters" in issue.casefold()
         for issue in issues
     )
+    if callable(progress_callback):
+        progress_callback(82, "Combining verified chapters", "Combining exact source mappings, saved assignments and unresolved-row diagnostics.")
     if identity_plan_conflict:
         identity_plan = []
         preserved_assignments = []
