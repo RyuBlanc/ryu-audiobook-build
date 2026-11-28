@@ -1132,6 +1132,10 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
             )
             self.assertTrue(plan["ready"], plan["issues"])
             self.assertEqual(plan["assignments"], [])
+            self.assertEqual(len(plan["preserved_assignments"]), 1)
+            self.assertEqual(plan["preserved_assignments"][0]["speakers"], ["Mira"])
+            self.assertTrue(plan["preserved_assignments"][0]["protected"])
+            self.assertTrue(plan["partial_ready"])
 
     def test_import_plan_blocks_recovery_bin_identity_collisions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3178,6 +3182,48 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
         self.assertEqual([row["passage_id"] for row in plan["assignments"]], ["ps-mira"])
         self.assertEqual([row["canonical_name"] for row in plan["characters"]], ["Mira"])
         self.assertGreaterEqual(plan["partial_summary"]["skipped_issues"], 1)
+
+    def test_complete_book_partial_plan_can_retain_exact_saved_assignments_without_rewriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, chapters, _passages, document = self._complete_book_fixture(Path(tmp))
+            document["characters"] = [{
+                "full_name": "Mira", "aliases": ["Captain Mira"], "version": "",
+                "notes": "Confirmed in the book.", "included_in_book": True,
+            }]
+            p1_row = next(row for row in document["dialogue_rows"] if row["Passage ID"] == "p1-dialogue")
+            p1_row["GPT Assigned Character"] = "Mira"
+            p1_row["GPT Confidence (0–1)"] = "0.98"
+            p2_row = next(row for row in document["dialogue_rows"] if row["Passage ID"] == "p2-dialogue")
+            p2_row["GPT Assigned Character"] = "Mira"
+            p2_row["GPT Confidence (0–1)"] = "0.97"
+            p2_row["Dialogue Text"] = "This stale text is not the current source span."
+
+            p1_passage = next(row for row in chapters[0]["current_passages"] if row["passage_id"] == "p1-dialogue")
+            chapters[0]["current_assignments"] = [{
+                "passage_id": p1_passage["passage_id"],
+                "chapter_revision": p1_passage["chapter_revision"],
+                "start": p1_passage["start"], "end": p1_passage["end"],
+                "text": p1_passage["text"], "speaker": "Mira", "speakers": ["Mira"],
+                "source": "manual", "multi_speaker_mode": "single",
+                "series": "Silver Archive",
+            }]
+            progress = []
+            plan = plan_complete_book_character_workbook_import(
+                document, series="Silver Archive", book_title="The Silver Archive",
+                registry_rows=[], project_characters=[], current_chapters=chapters,
+                progress_callback=lambda value, stage, message: progress.append((value, stage, message)),
+            )
+            self.assertFalse(plan["ready"], plan["issues"])
+            self.assertTrue(plan["partial_ready"])
+            self.assertEqual(plan["assignments"], [])
+            self.assertEqual(len(plan["preserved_assignments"]), 1)
+            self.assertEqual(plan["preserved_assignments"][0]["passage_id"], "p1-dialogue")
+            self.assertEqual(plan["preserved_assignments"][0]["speakers"], ["Mira"])
+            self.assertEqual(plan["partial_summary"]["existing_assignments_preserved"], 1)
+            self.assertEqual(plan["summary"]["existing_assignments_preserved"], 1)
+            self.assertEqual(plan["summary"]["dialogue_assignments"], 0)
+            self.assertTrue(any("exact source text" in issue.casefold() for issue in plan["issues"]))
+            self.assertTrue(any(stage.startswith("Checking chapter") for _, stage, _ in progress))
 
     def test_complete_book_partial_plan_keeps_verified_chapter_assignments(self):
         with tempfile.TemporaryDirectory() as tmp:
