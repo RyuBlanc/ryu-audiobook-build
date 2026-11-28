@@ -4679,6 +4679,7 @@
     const assignmentDiagnostics = preview?.assignment_diagnostics && typeof preview.assignment_diagnostics === 'object'
       ? preview.assignment_diagnostics : {};
     const verifiedAssignments = Number(assignmentDiagnostics.verified_dialogue_assignments ?? partialSummary.dialogue_assignments ?? 0);
+    const preservedAssignments = Number(assignmentDiagnostics.existing_saved_assignments_preserved ?? partialSummary.existing_assignments_preserved ?? 0);
     const proposedNarrationReclassifications = Number(assignmentDiagnostics.proposed_narration_reclassifications || partialSummary.narration_reclassifications || 0);
     const verifiedNarrationReclassifications = Number(assignmentDiagnostics.verified_narration_reclassifications || partialSummary.narration_reclassifications || 0);
     const gptSpeakerRows = Number(assignmentDiagnostics.dialogue_rows_with_gpt_speakers || 0);
@@ -4687,11 +4688,12 @@
     const workbookDialogueRows = Number(assignmentDiagnostics.dialogue_rows || 0);
     const registerEntries = Number(assignmentDiagnostics.character_register_entries ?? partialSummary.characters ?? 0);
     const canPartialImport = preview?.partial_ready === true &&
-      (verifiedAssignments > 0 || verifiedNarrationReclassifications > 0) &&
+      (verifiedAssignments > 0 || preservedAssignments > 0 || verifiedNarrationReclassifications > 0) &&
       Boolean(String(preview?.token || '').trim());
     const partialImportButton = canPartialImport
-      ? '<button type="button" class="btn" data-workbook-import-partial>Assign the GPT characters · ' +
-        Number(partialSummary.dialogue_assignments || 0) + ' speaker assignments · ' +
+      ? '<button type="button" class="btn" data-workbook-import-partial>Import verified entries · ' +
+        Number(partialSummary.dialogue_assignments || 0) + ' new assignments · ' +
+        preservedAssignments + ' existing assignments preserved · ' +
         Number(partialSummary.narration_reclassifications || 0) + ' narration reclassifications · ' +
         Number(partialSummary.characters || 0) + ' identities</button>'
       : '';
@@ -4701,6 +4703,8 @@
       : verifiedAssignments === 0 && verifiedNarrationReclassifications > 0
         ? 'No character speaker assignments are being applied, but ' + verifiedNarrationReclassifications +
           ' exact-source Dialogue rows are explicitly classified as Narration. These rows will be saved as Narrator, not Third Person or a new character. Character Register entries: ' + registerEntries + '.'
+        : verifiedAssignments === 0 && preservedAssignments > 0
+        ? 'No new assignment writes are needed for ' + preservedAssignments + ' exact source-matched rows because their saved speaker identities already match the workbook. Those saved assignments will be preserved, not overwritten. The verified Character Register identities and aliases can still be reconciled; unmatched or conflicting rows remain unchanged.'
         : verifiedAssignments === 0 && proposedNarrationReclassifications > 0 && verifiedNarrationReclassifications === 0
           ? 'The workbook contains ' + proposedNarrationReclassifications + ' proposed Dialogue → Narration classifications, but none passed exact-source, Narrator-role and evidence validation. Those passages will remain unchanged until corrected.'
           : verifiedAssignments === 0
@@ -4715,7 +4719,8 @@
       ' · GPT speaker rows: ' + gptSpeakerRows +
       ' · Exact source-mapped speaker rows: ' + mappedSpeakerRows +
       ' · Unmapped speaker rows: ' + unmappedSpeakerRows +
-      ' · Verified speaker assignments: ' + verifiedAssignments +
+      ' · New speaker assignments: ' + verifiedAssignments +
+      ' · Existing assignments preserved: ' + preservedAssignments +
       ' · Verified Narration reclassifications: ' + verifiedNarrationReclassifications +
       ' · Character Register entries: ' + registerEntries + '</p></div>';
     const unmatchedWorkbookHtml = unmatchedWorkbookRows.length
@@ -4880,6 +4885,7 @@
           'Import only the verified entries from this workbook?\n\n' +
           'Character identities to merge/create: ' + Number(safe.characters || 0) + '\n' +
           'Exact dialogue speaker assignments to add: ' + Number(safe.dialogue_assignments || 0) + '\n' +
+          'Existing exact saved assignments to preserve: ' + Number(safe.existing_assignments_preserved || 0) + '\n' +
           'Source-verified Dialogue → Narration reclassifications: ' + Number(safe.narration_reclassifications || 0) + '\n' +
           'Source-verified stale AI records to retire: ' + Number(safe.stale_assignments_to_retire || 0) + '\n' +
           'Source-verified wording corrections: ' + Number(safe.text_corrections || 0) + '\n' +
@@ -4891,9 +4897,9 @@
           return;
         }
         try {
-          const result = await call('character.workbook.import.commit', {
+          const result = await runCharacterWorkbookTask('character.workbook.import.commit', {
             token:String(preview.token || ''), allow_partial:true
-          });
+          }, 'Importing verified workbook entries');
           await refreshChapters();
           await refreshCharacters();
           await refreshCharacterLibrary();
@@ -4909,7 +4915,9 @@
             ' · ' + Number(result.characters_merged || 0) + ' identities merged · ' +
             Number(result.characters_created || 0) + ' new identities · ' +
             Number(result.dialogue_assignments || 0) + ' dialogue speaker assignments added · ' +
-            Number(result.narration_reclassifications || 0) + ' Dialogue → Narration reclassifications applied. ' +
+            Number(result.existing_assignments_preserved || 0) + ' existing exact assignments preserved · ' +
+            Number(result.narration_reclassifications || 0) + ' Dialogue → Narration reclassifications applied. '
+            + '' + ' '
             skipped + ' unresolved item(s) were skipped and left unchanged. Existing manual assignments and voice profiles were preserved.';
           message(confirmation);
           const skippedLines = (Array.isArray(result.skipped_issues) ? result.skipped_issues : [])
@@ -5114,8 +5122,56 @@
     );
   }
 
+  async function runCharacterWorkbookTask(command, payload, title) {
+    const started = await call(command, payload || {});
+    if (!started?.background || !String(started.job_id || '').trim()) return started;
+    const taskId = String(started.job_id);
+    const content =
+      '<div role="status" aria-live="polite" style="display:flex;flex-direction:column;gap:12px;min-width:280px">' +
+      '<b data-workbook-task-stage>Starting workbook operation…</b>' +
+      '<div style="height:10px;background:rgba(148,163,184,.22);border-radius:999px;overflow:hidden">' +
+      '<div data-workbook-task-fill style="height:100%;width:2%;background:var(--accent,#dc2626);border-radius:999px;transition:width .2s ease"></div></div>' +
+      '<span data-workbook-task-percent>2%</span>' +
+      '<p data-workbook-task-message style="margin:0;line-height:1.5">The app remains responsive while this work runs in the background.</p>' +
+      '<p style="margin:0;font-size:12px;opacity:.75">Keep the app open. Preflight does not modify the book; a confirmed import is revalidated before saving.</p>' +
+      '</div>';
+    const overlay = openCharacterWorkbookDialog(
+      title || 'Processing Character Studio workbook', content,
+      '<button type="button" class="btn secondary" disabled>Working…</button>'
+    );
+    try {
+      while (true) {
+        await new Promise(resolve => setTimeout(resolve, 450));
+        const task = await call('character.workbook.import.task.get', {job_id:taskId});
+        const progress = Math.max(0, Math.min(100, Number(task.progress || 0)));
+        const stage = String(task.stage || 'Working');
+        const messageText = String(task.message || 'Workbook operation is running.');
+        const stageNode = overlay?.querySelector?.('[data-workbook-task-stage]');
+        const messageNode = overlay?.querySelector?.('[data-workbook-task-message]');
+        const fillNode = overlay?.querySelector?.('[data-workbook-task-fill]');
+        const percentNode = overlay?.querySelector?.('[data-workbook-task-percent]');
+        if (stageNode) stageNode.textContent = stage;
+        if (messageNode) messageNode.textContent = messageText;
+        if (fillNode) fillNode.style.width = progress + '%';
+        if (percentNode) percentNode.textContent = progress + '%';
+        const state = String(task.state || '').toLowerCase();
+        if (state === 'completed' || state === 'cancelled') {
+          closeCharacterWorkbookDialog();
+          return task.result || {cancelled:state === 'cancelled'};
+        }
+        if (state === 'failed') {
+          closeCharacterWorkbookDialog();
+          throw new Error(String(task.error || task.message || 'The workbook operation failed.'));
+        }
+      }
+    } catch (error) {
+      closeCharacterWorkbookDialog();
+      throw error;
+    }
+  }
+
   async function importCompletedCharacterWorkbook(selectedPath = '') {
-    const preview = await call('character.workbook.import.preview', selectedPath ? {path:selectedPath} : {});
+    const preview = await runCharacterWorkbookTask('character.workbook.import.preview', selectedPath ? {path:selectedPath} : {}, 'Checking Character Studio workbook');
     if (preview?.cancelled) return;
     if (preview?.refreshed) {
       const retained = Number(preview.gpt_assignments_carried || 0);
@@ -5207,6 +5263,7 @@
       'Rows with GPT speaker values: ' + Number(assignmentDiagnostics.dialogue_rows_with_gpt_speakers || 0) + '\n' +
       'Speaker rows mapped to exact source passages: ' + Number(assignmentDiagnostics.speaker_rows_exactly_mapped || 0) + '\n' +
       'Verified dialogue speaker assignments to save: ' + Number(assignmentDiagnostics.verified_dialogue_assignments || summary.dialogue_assignments || 0) + '\n' +
+      'Exact saved assignments already matching the workbook: ' + Number(assignmentDiagnostics.existing_saved_assignments_preserved || 0) + '\n' +
       'Verified Dialogue → Narration reclassifications to save: ' + Number(assignmentDiagnostics.verified_narration_reclassifications || summary.narration_reclassifications || 0) + '\n' +
       'Character Register identities: ' + Number(assignmentDiagnostics.character_register_entries || summary.characters_in_register || 0);
     const prompt = 'Assign the GPT characters in Series "' + preview.series +
@@ -5227,7 +5284,7 @@
       '\n\nCharacter identity plan:\n' + (identityLines.join('\n') || 'No character changes.') +
       '\n\nExisting character voice profiles will be preserved. New characters will be added without a voice until you choose one in Character Studio. Continue?';
     if (!await confirmCharacterWorkbookImport(prompt)) return;
-    const result = await call('character.workbook.import.commit', {token:preview.token});
+    const result = await runCharacterWorkbookTask('character.workbook.import.commit', {token:preview.token}, 'Importing verified workbook entries');
     await refreshChapters();
     await refreshCharacters();
     await refreshCharacterLibrary();
@@ -5242,6 +5299,7 @@
       result.characters_merged + ' identities merged · ' + result.characters_created +
       ' new identities · ' + result.aliases_merged + ' aliases reconciled · ' +
       result.dialogue_assignments + ' dialogue speaker assignments added · ' +
+      Number(result.existing_assignments_preserved || 0) + ' existing exact assignments preserved · ' +
       Number(result.narration_reclassifications || 0) + ' Dialogue → Narration reclassifications applied · ' +
       Number(result.saved_assignments_replaced || 0) + ' stale AI/outsourced assignments replaced · ' +
       Number(result.text_corrections_applied || 0) + ' GPT source-text corrections applied. Existing voice profiles and manual assignments were preserved.';
