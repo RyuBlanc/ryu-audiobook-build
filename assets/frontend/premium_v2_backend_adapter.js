@@ -4916,8 +4916,7 @@
             Number(result.characters_created || 0) + ' new identities · ' +
             Number(result.dialogue_assignments || 0) + ' dialogue speaker assignments added · ' +
             Number(result.existing_assignments_preserved || 0) + ' existing exact assignments preserved · ' +
-            Number(result.narration_reclassifications || 0) + ' Dialogue → Narration reclassifications applied. '
-            + '' + ' '
+            Number(result.narration_reclassifications || 0) + ' Dialogue → Narration reclassifications applied · ' +
             skipped + ' unresolved item(s) were skipped and left unchanged. Existing manual assignments and voice profiles were preserved.';
           message(confirmation);
           const skippedLines = (Array.isArray(result.skipped_issues) ? result.skipped_issues : [])
