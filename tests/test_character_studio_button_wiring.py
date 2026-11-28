@@ -141,7 +141,8 @@ class CharacterStudioButtonWiringTests(unittest.TestCase):
         shared_dialog = self.adapter[dialog_start:dialog_end]
         self.assertIn("[data-workbook-dialog-close]", shared_dialog)
         self.assertIn("closeCharacterWorkbookDialog()", shared_dialog)
-        self.assertIn("call('character.workbook.import.commit'", block)
+        self.assertIn("runCharacterWorkbookTask('character.workbook.import.commit'", block)
+        self.assertIn("character.workbook.import.task.get", self.adapter)
         self.assertIn("allow_partial:true", block)
         self.assertIn("call('chapter.dialogue.assign'", block)
         self.assertIn("speakerAssignmentSaved = true;", block)
