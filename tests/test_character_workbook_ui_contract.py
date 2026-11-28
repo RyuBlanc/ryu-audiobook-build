@@ -628,12 +628,10 @@ class CharacterWorkbookUiContractTests(unittest.TestCase):
                 patch.object(host, "read_character_workbook", return_value=document),
                 patch.object(host, "list_reusable_characters", return_value=[]),
             ):
-                response = json.loads(
-                    bridge.dispatch("character.workbook.import.preview", "{}")
-                )
+                preview = bridge._character_workbook_import_preview({})
 
-            self.assertTrue(response.get("success"), response)
-            review_items = response["data"]["review_items"]
+            self.assertTrue(preview.get("ready") is False)
+            review_items = preview["review_items"]
             self.assertEqual(len(review_items), 1)
             item = review_items[0]
             self.assertTrue(item["mapped_exact_speaker_row"])
