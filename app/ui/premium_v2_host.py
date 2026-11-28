@@ -807,6 +807,8 @@ class PremiumV2Bridge(QObject):
             "character.workbook.export": True,
             "character.workbook.import.preview": True,
             "character.workbook.import.commit": True,
+            "character.workbook.import.task.get": True,
+            "character.workbook.refresh.save": True,
             "character_library.list": True,
             "character_library.deleted.list": True,
             "character_library.restore": True,
@@ -6763,10 +6765,13 @@ class PremiumV2Bridge(QObject):
             if str(Path(project.folder).resolve()) != session.get("project_folder"):
                 raise ValueError("The active book changed after preview. Reopen the workbook in the correct project.")
             path = Path(session.get("path") or "")
+            if progress:
+                progress(4, "Opening reviewed workbook", "Re-reading the original workbook before commit; saved book data is still unchanged.")
             document = read_character_workbook(path)
             if document["sha256"] != session.get("sha256"):
                 raise ValueError("The workbook changed after preview. Import it again to review the latest contents.")
             if progress:
+                progress(12, "Workbook unchanged", "Workbook SHA-256 matches the reviewed file. Verifying the latest identity and source mappings.")
                 progress(18, "Revalidating import plan", "Rechecking the saved Character Library, cast, voice links and exact passage mappings.")
             state, series, chapter, plan = self._character_workbook_import_plan(project, document, progress_callback=progress)
             if not plan["ready"] and not (
