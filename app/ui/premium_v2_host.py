@@ -5883,27 +5883,28 @@ class PremiumV2Bridge(QObject):
             "refresh_pending": True,
             "original_path": str(original),
             "default_path": str(default_path),
-            "workbook_base64": base64.b64encode(workbook_bytes).decode("ascii"),
+            "_workbook_bytes": workbook_bytes,
             "series": series,
             **summary,
         }
 
     def _character_workbook_refresh_save(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Save a worker-prepared refreshed workbook using a GUI-thread file dialog."""
-        original_text = str((payload or {}).get("original_path") or "").strip()
-        encoded = str((payload or {}).get("workbook_base64") or "").strip()
-        if not original_text or not encoded:
-            raise ValueError("The refreshed workbook data or original path is missing. Repeat the workbook check.")
-        original = Path(original_text).expanduser()
+        task_id = str((payload or {}).get("task_id") or "").strip()
+        if not task_id:
+            raise ValueError("The refreshed workbook task ID is missing. Repeat the workbook check.")
+        with self._character_workbook_task_lock:
+            task = self._character_workbook_tasks.get(task_id)
+            result = task.get("result") if isinstance(task, dict) else None
+        if not isinstance(result, dict) or not result.get("refresh_pending"):
+            raise ValueError("The prepared refreshed workbook is no longer available. Repeat the workbook check.")
+        original = Path(str(result.get("original_path") or "")).expanduser()
+        workbook_bytes = result.get("_workbook_bytes")
         if original.suffix.casefold() != ".xlsx" or not original.is_file():
             raise ValueError("The original GPT workbook is no longer available. Select it again.")
-        try:
-            workbook_bytes = base64.b64decode(encoded.encode("ascii"), validate=True)
-        except (ValueError, binascii.Error, UnicodeEncodeError) as exc:
-            raise ValueError("The refreshed workbook data is invalid. The original workbook was not modified.") from exc
-        if not workbook_bytes or len(workbook_bytes) > 25 * 1024 * 1024:
-            raise ValueError("The refreshed workbook exceeds the supported 25 MB limit.")
-        default_path = str((payload or {}).get("default_path") or original.with_name(original.stem + "_Refreshed.xlsx"))
+        if not isinstance(workbook_bytes, bytes) or not workbook_bytes or len(workbook_bytes) > 25 * 1024 * 1024:
+            raise ValueError("The refreshed workbook data is invalid or exceeds the supported 25 MB limit.")
+        default_path = str(result.get("default_path") or original.with_name(original.stem + "_Refreshed.xlsx"))
         destination_text, _ = QFileDialog.getSaveFileName(
             self._character_workbook_dialog_parent(),
             "Save Refreshed Complete-Book Character Workbook",
@@ -5912,6 +5913,10 @@ class PremiumV2Bridge(QObject):
             options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not destination_text:
+            with self._character_workbook_task_lock:
+                current = self._character_workbook_tasks.get(task_id)
+                if current is not None:
+                    current["result"] = None
             return {"cancelled": True}
         destination = Path(destination_text).expanduser()
         if destination.suffix.casefold() != ".xlsx":
@@ -5941,12 +5946,16 @@ class PremiumV2Bridge(QObject):
                 pass
             Path(temporary).unlink(missing_ok=True)
             raise
+        with self._character_workbook_task_lock:
+            current = self._character_workbook_tasks.get(task_id)
+            if current is not None:
+                current["result"] = None
         return {
             "cancelled": False, "refreshed": True,
             "path": str(destination.resolve()),
-            "series": str((payload or {}).get("series") or ""),
+            "series": str(result.get("series") or ""),
             **{
-                key: (payload or {}).get(key)
+                key: result.get(key)
                 for key in (
                     "exact_dialogue_rows_carried", "gpt_assignments_carried",
                     "new_or_changed_dialogue_rows_for_review", "unresolved_dialogue_passages",
@@ -6125,11 +6134,19 @@ class PremiumV2Bridge(QObject):
             task = self._character_workbook_tasks.get(job_id)
             if not isinstance(task, dict):
                 raise ValueError("The workbook task is no longer available in this app session.")
+            raw_result = task.get("result")
+            public_result = raw_result
+            if isinstance(raw_result, dict) and raw_result.get("refresh_pending"):
+                public_result = {
+                    key: value for key, value in raw_result.items()
+                    if key != "_workbook_bytes"
+                }
+                public_result["refresh_task_id"] = job_id
             return {
                 "job_id": job_id, "task_type": task.get("task_type"),
                 "state": task.get("state"), "progress": task.get("progress", 0),
                 "stage": task.get("stage"), "message": task.get("message"),
-                "result": task.get("result"), "error": task.get("error"),
+                "result": public_result, "error": task.get("error"),
                 "updated_at": task.get("updated_at"),
             }
 
