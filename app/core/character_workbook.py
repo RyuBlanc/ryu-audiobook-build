@@ -2781,8 +2781,9 @@ def plan_complete_book_character_workbook_import(
         }
         for row in current
     ])
-    if current_revision != _clean(info.get("Book Revision")):
-        raise ValueError("One or more chapters changed after export. Export the complete book again.")
+    # A changed chapter must not invalidate every unchanged chapter in the book.
+    # Each chapter is checked independently against its full exported source hash below.
+    # Keep the active aggregate revision in the plan so preview/commit still detect races.
     rows_by_chapter = {chapter_id: [] for chapter_id in reference_ids}
     for row in document.get("dialogue_rows") or []:
         chapter_id = _clean(row.get("Chapter ID"))
@@ -2796,9 +2797,37 @@ def plan_complete_book_character_workbook_import(
             raise ValueError("A Dialogue Split Corrections row references an unknown chapter.")
         split_rows_by_chapter[chapter_id].append(row)
 
-    # Compute workbook coverage once before chapter scoping. A GPT response in
-    # Chapter 4 must be visible to Chapter 1 when the app decides whether other
-    # exact-mapped rows are intentional unidentified-speaker fallbacks.
+    # Identify chapters whose exported identity and complete source context still
+    # match. Passage-level matching below remains exact; this book-level check only
+    # decides whether a chapter is eligible to participate in the import at all.
+    chapter_source_issues = {}
+    source_compatible_chapter_ids = set()
+    for reference in references:
+        chapter_id = _clean(reference.get("chapter_id"))
+        active = current_by_id[chapter_id]
+        reasons = []
+        try:
+            identity_matches = (
+                int(active.get("chapter_number") or 0) == int(reference["chapter_number"])
+                and _clean(active.get("chapter_title")) == _clean(reference.get("chapter_title"))
+            )
+        except (TypeError, ValueError, OverflowError):
+            identity_matches = False
+        if not identity_matches:
+            reasons.append("chapter number or title changed")
+        active_text = str(active.get("text") or "")
+        if sha256(active_text.encode("utf-8")).hexdigest() != _clean(reference.get("context_sha256")):
+            reasons.append("complete source text changed")
+        if len(re.findall(r"\S+", active_text)) != int(reference.get("word_count") or 0):
+            reasons.append("source word count changed")
+        if reasons:
+            chapter_source_issues[chapter_id] = reasons
+        else:
+            source_compatible_chapter_ids.add(chapter_id)
+
+    # Only source-compatible chapters may contribute to the book-wide signal
+    # that allows a blank single-turn Dialogue row to use Third Person fallback.
+    # GPT output in an excluded chapter must never trigger fallback elsewhere.
     book_has_gpt_dialogue_output = any(
         _clean(row.get("GPT Assigned Character"))
         or _clean(row.get("GPT Assigned Characters (JSON)"))
@@ -2808,8 +2837,13 @@ def plan_complete_book_character_workbook_import(
             and "routed to third person fallback" in _clean(row.get("Evidence / Notes (GPT)")).casefold()
         )
         for row in (document.get("dialogue_rows") or [])
-        if isinstance(row, dict) and _clean(row.get("Passage Type")).casefold() == "dialogue"
-    ) or bool(document.get("dialogue_split_corrections"))
+        if isinstance(row, dict)
+        and _clean(row.get("Passage Type")).casefold() == "dialogue"
+        and _clean(row.get("Chapter ID")) in source_compatible_chapter_ids
+    ) or any(
+        split_rows_by_chapter.get(chapter_id)
+        for chapter_id in source_compatible_chapter_ids
+    )
     chapter_plans, issues = [], []
     superseded_assignments = []
     passage_rebases = []
@@ -2821,32 +2855,63 @@ def plan_complete_book_character_workbook_import(
     for reference in sorted(references, key=lambda item: (int(item["chapter_number"]), item["chapter_id"])):
         chapter_id = _clean(reference.get("chapter_id"))
         active = current_by_id[chapter_id]
-        if (int(active.get("chapter_number") or 0) != int(reference["chapter_number"])
-            or _clean(active.get("chapter_title")) != _clean(reference.get("chapter_title"))
-            or _clean(active.get("chapter_revision")) != _clean(reference.get("chapter_revision"))):
-            raise ValueError("Chapter %s changed after export. Export the complete book again." % reference["chapter_number"])
+        if chapter_id in chapter_source_issues:
+            reasons = ", ".join(chapter_source_issues[chapter_id])
+            issues.append(
+                "Chapter %s (%s) changed after export (%s). Its GPT speaker assignments, "
+                "passage reclassifications and source-text corrections were excluded. "
+                "Other source-verified chapters can still be reviewed through explicit partial import."
+                % (
+                    reference["chapter_number"],
+                    _clean(reference.get("chapter_title")) or "Untitled",
+                    reasons,
+                )
+            )
+            chapter_plans.append({
+                "chapter_id": chapter_id,
+                "chapter_number": int(active.get("chapter_number") or reference["chapter_number"]),
+                "chapter_title": _clean(active.get("chapter_title")),
+                "chapter_revision": _clean(active.get("chapter_revision")),
+                "passage_count": len(active.get("current_passages") or []),
+                "assignments": [],
+                "source_verified": False,
+                "exclusion_reasons": list(chapter_source_issues[chapter_id]),
+            })
+            continue
+
         passages = list(active.get("current_passages") or [])
         assignments = list(active.get("current_assignments") or [])
         # Passage IDs/counts can change when dialogue classification is corrected.
-        # The chapter text hash and revision below still must match exactly; each
-        # workbook row is then rebased only by its unique exact text + source span.
+        # The complete source text and stable chapter identity were verified above;
+        # every workbook row is then rebased only by its unique exact text + span.
         active_text = str(active.get("text") or "")
-        if sha256(active_text.encode("utf-8")).hexdigest() != _clean(reference.get("context_sha256")):
-            raise ValueError("Chapter %s context does not match the active source text. Export the complete book again." % reference["chapter_number"])
-        if len(re.findall(r"\S+", active_text)) != int(reference.get("word_count") or 0):
-            raise ValueError("Chapter %s word count does not match the active source text. Export the complete book again." % reference["chapter_number"])
+        active_number = int(active.get("chapter_number") or reference["chapter_number"])
+        active_title = _clean(active.get("chapter_title"))
+        active_revision = _clean(active.get("chapter_revision"))
         chapter_info = dict(info)
         chapter_info.update({
             "Chapter ID": chapter_id,
-            "Chapter Number": str(reference["chapter_number"]),
-            "Chapter Title": _clean(reference.get("chapter_title")),
-            "Chapter Revision": _clean(reference.get("chapter_revision")),
+            "Chapter Number": str(active_number),
+            "Chapter Title": active_title,
+            "Chapter Revision": active_revision,
             "Passage Count": str(len(passages)),
         })
+        # A revision-token change is safe to rebase only after the stable chapter ID,
+        # number/title and entire source text have matched. Do not mutate the parsed
+        # workbook: normalize only the scoped planner copy for exact row checks.
+        scoped_dialogue_rows = []
+        for source_row in rows_by_chapter[chapter_id]:
+            scoped_row = dict(source_row)
+            scoped_row.update({
+                "Chapter Number": str(active_number),
+                "Chapter Title": active_title,
+                "Chapter Revision (Reference)": active_revision,
+            })
+            scoped_dialogue_rows.append(scoped_row)
         chapter_document = dict(document)
         chapter_document.update({
             "info": chapter_info,
-            "dialogue_rows": rows_by_chapter[chapter_id],
+            "dialogue_rows": scoped_dialogue_rows,
             "dialogue_split_corrections": split_rows_by_chapter[chapter_id],
             "_active_chapter_text": active_text,
             "_book_has_gpt_dialogue_output": book_has_gpt_dialogue_output,
@@ -2874,37 +2939,38 @@ def plan_complete_book_character_workbook_import(
         issues.extend(plan.get("issues") or [])
         for mapping in plan.get("passage_mappings") or []:
             item = dict(mapping)
-            item["chapter_number"] = int(reference["chapter_number"])
+            item["chapter_number"] = active_number
             passage_mappings.append(item)
         for rebase in plan.get("passage_rebases") or []:
             item = dict(rebase)
-            item["chapter_number"] = int(reference["chapter_number"])
+            item["chapter_number"] = active_number
             passage_rebases.append(item)
         for reclassification in plan.get("passage_reclassifications") or []:
             item = dict(reclassification)
-            item["chapter_number"] = int(reference["chapter_number"])
+            item["chapter_number"] = active_number
             passage_reclassifications.append(item)
         for correction in plan.get("text_corrections") or []:
             item = dict(correction)
-            item["chapter_number"] = int(reference["chapter_number"])
+            item["chapter_number"] = active_number
             text_corrections.append(item)
         for saved_assignment in plan.get("superseded_assignments") or []:
             item = dict(saved_assignment)
             item["chapter_id"] = chapter_id
-            item["chapter_number"] = int(reference["chapter_number"])
+            item["chapter_number"] = active_number
             superseded_assignments.append(item)
         chapter_entry = {
             "chapter_id": chapter_id,
-            "chapter_number": int(reference["chapter_number"]),
-            "chapter_title": _clean(reference.get("chapter_title")),
-            "chapter_revision": _clean(reference.get("chapter_revision")),
+            "chapter_number": active_number,
+            "chapter_title": active_title,
+            "chapter_revision": active_revision,
             "passage_count": len(passages),
             "assignments": [],
+            "source_verified": True,
         }
         for assignment in plan.get("assignments") or []:
             imported = dict(assignment)
-            imported["chapter_number"] = int(reference["chapter_number"])
-            imported["chapter_revision"] = _clean(reference.get("chapter_revision"))
+            imported["chapter_number"] = active_number
+            imported["chapter_revision"] = active_revision
             chapter_entry["assignments"].append(imported)
         chapter_plans.append(chapter_entry)
 
@@ -2920,6 +2986,39 @@ def plan_complete_book_character_workbook_import(
         superseded_assignments = []
         for chapter in chapter_plans:
             chapter["assignments"] = []
+    # A partial import must not create identities whose only source support lies
+    # in excluded chapters. Use exact-mapped speaker rows, including unchanged
+    # manual assignments where the planner correctly has no new assignment delta.
+    if chapter_source_issues:
+        verified_workbook_passage_ids = {
+            _clean(mapping.get("workbook_passage_id"))
+            for mapping in passage_mappings
+            if _clean(mapping.get("chapter_id")) not in chapter_source_issues
+        }
+        verified_speaker_tokens = set()
+        for workbook_row in (document.get("dialogue_rows") or []):
+            if (
+                not isinstance(workbook_row, dict)
+                or _clean(workbook_row.get("Passage ID")) not in verified_workbook_passage_ids
+            ):
+                continue
+            try:
+                verified_names = _workbook_speaker_names(workbook_row)
+            except ValueError:
+                verified_names = []
+            verified_speaker_tokens.update(_key(name) for name in verified_names if _clean(name))
+        identity_plan = [
+            row for row in identity_plan
+            if any(
+                _key(token) in verified_speaker_tokens
+                for token in [
+                    row.get("canonical_name"),
+                    row.get("identity_base_name"),
+                    *(row.get("aliases") or []),
+                ]
+                if _clean(token)
+            )
+        ]
     # Otherwise keep each independently source-verified row. Unresolved rows
     # remain issues and will be skipped only after explicit partial-import consent.
     assignments = [
@@ -3036,6 +3135,7 @@ def character_workbook_assignment_diagnostics(document: dict, plan: dict | None 
         or "does not match the active chapter" in issue.casefold()
         or "no current passage has the same exact source text" in issue.casefold()
         or "references a different chapter revision" in issue.casefold()
+        or ("chapter " in issue.casefold() and "changed after export" in issue.casefold())
     )
     assignments = [
         row for row in (plan.get("assignments") or [])

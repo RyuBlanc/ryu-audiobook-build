@@ -2209,16 +2209,112 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
             self.assertTrue(any("could not be safely matched" in issue for issue in plan["issues"]))
             self.assertTrue(any("missing from the workbook" in issue for issue in plan["issues"]))
 
-    def test_complete_book_import_rejects_stale_chapter_context_or_missing_chapter(self):
+    def test_complete_book_import_skips_changed_chapter_and_keeps_only_verified_chapter_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, chapters, _passages, document = self._complete_book_fixture(Path(tmp))
+            document["characters"] = [
+                {
+                    "full_name": "Mira", "aliases": ["Captain Mira"], "version": "",
+                    "notes": "Supported by the unchanged first chapter.", "included_in_book": True,
+                },
+                {
+                    "full_name": "Ren", "aliases": ["The Silver Knight"], "version": "",
+                    "notes": "Appears only in the changed second chapter.", "included_in_book": True,
+                },
+            ]
+            for row in document["dialogue_rows"]:
+                if row["Passage ID"] == "p1-dialogue":
+                    row["GPT Assigned Character"] = "Mira"
+                    row["GPT Confidence (0–1)"] = "0.97"
+                elif row["Passage ID"] == "p2-dialogue":
+                    row["GPT Assigned Character"] = "Ren"
+                    row["GPT Confidence (0–1)"] = "0.96"
+
+            changed = [dict(row) for row in chapters]
+            changed[1] = {
+                **changed[1],
+                "text": changed[1]["text"] + "\nRen looked away.",
+                "chapter_revision": "revision-002-changed",
+            }
+            plan = plan_complete_book_character_workbook_import(
+                document, series="Silver Archive", book_title="The Silver Archive",
+                registry_rows=[], project_characters=[], current_chapters=changed,
+            )
+            diagnostics = character_workbook_assignment_diagnostics(document, plan)
+
+            self.assertFalse(plan["ready"])
+            self.assertTrue(plan["partial_ready"])
+            self.assertEqual(
+                [(row["chapter_id"], row["speaker"]) for row in plan["assignments"]],
+                [("chapter-001", "Mira")],
+            )
+            self.assertEqual(
+                [row["canonical_name"] for row in plan["characters"]],
+                ["Mira"],
+                "A character supported only by the excluded chapter must not be imported.",
+            )
+            skipped = next(row for row in plan["chapters"] if row["chapter_id"] == "chapter-002")
+            self.assertFalse(skipped["source_verified"])
+            self.assertEqual(skipped["assignments"], [])
+            self.assertEqual(diagnostics["source_mismatch_issue_count"], 1)
+            self.assertTrue(any(
+                "Chapter 2" in issue and "complete source text changed" in issue
+                and "excluded" in issue
+                for issue in plan["issues"]
+            ))
+
+    def test_complete_book_import_rebases_revision_token_only_when_full_source_is_identical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, chapters, _passages, document = self._complete_book_fixture(Path(tmp))
+            document["characters"] = [{
+                "full_name": "Mira", "aliases": ["Captain Mira"], "version": "",
+                "notes": "", "included_in_book": True,
+            }]
+            for row in document["dialogue_rows"]:
+                if row["Passage ID"] == "p1-dialogue":
+                    row["GPT Assigned Character"] = "Mira"
+                    row["GPT Confidence (0–1)"] = "0.97"
+                elif row["Passage ID"] == "p2-dialogue":
+                    row["GPT Assigned Character"] = "Captain Mira"
+                    row["GPT Confidence (0–1)"] = "0.94"
+
+            changed = [dict(row) for row in chapters]
+            changed[0] = dict(changed[0])
+            changed_revision = "revision-001-recomputed"
+            changed[0]["chapter_revision"] = changed_revision
+            changed[0]["current_passages"] = [
+                {**passage, "chapter_revision": changed_revision}
+                for passage in changed[0]["current_passages"]
+            ]
+            plan = plan_complete_book_character_workbook_import(
+                document, series="Silver Archive", book_title="The Silver Archive",
+                registry_rows=[], project_characters=[], current_chapters=changed,
+            )
+
+            self.assertTrue(plan["ready"], plan["issues"])
+            self.assertEqual(len(plan["assignments"]), 2)
+            first_chapter_assignment = next(
+                row for row in plan["chapter_assignments"] if row["chapter_id"] == "chapter-001"
+            )["assignments"][0]
+            self.assertEqual(first_chapter_assignment["chapter_revision"], changed_revision)
+
+    def test_complete_book_import_rejects_stale_chapter_context_and_missing_chapter(self):
         with tempfile.TemporaryDirectory() as tmp:
             _path, chapters, _passages, document = self._complete_book_fixture(Path(tmp))
             changed = [dict(row) for row in chapters]
-            changed[1] = {**changed[1], "text": changed[1]["text"] + "New sentence."}
-            with self.assertRaisesRegex(ValueError, "context does not match"):
-                plan_complete_book_character_workbook_import(
-                    document, series="Silver Archive", book_title="The Silver Archive",
-                    registry_rows=[], project_characters=[], current_chapters=changed,
-                )
+            changed[1] = {
+                **changed[1],
+                "text": changed[1]["text"] + "New sentence.",
+                "chapter_revision": "revision-002-changed",
+            }
+            plan = plan_complete_book_character_workbook_import(
+                document, series="Silver Archive", book_title="The Silver Archive",
+                registry_rows=[], project_characters=[], current_chapters=changed,
+            )
+            self.assertFalse(plan["ready"])
+            self.assertFalse(plan["partial_ready"])
+            self.assertEqual(plan["assignments"], [])
+            self.assertTrue(any("Chapter 2" in issue and "excluded" in issue for issue in plan["issues"]))
             with self.assertRaisesRegex(ValueError, "exact active book chapter set"):
                 plan_complete_book_character_workbook_import(
                     document, series="Silver Archive", book_title="The Silver Archive",
