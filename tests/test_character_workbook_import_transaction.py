@@ -513,50 +513,36 @@ class CharacterWorkbookImportTransactionTests(unittest.TestCase):
             original = folder / "completed.xlsx"
             original.write_bytes(b"original GPT workbook")
             original_bytes = original.read_bytes()
-            chapter = SimpleNamespace(
-                number=1, title="The Arrival", chapter_id="chapter-001",
-                text="“Mira, listen!”", dialogue_assignments=[],
-            )
-            project = SimpleNamespace(
-                folder=folder, title="The Silver Archive", chapters=[chapter],
-            )
-            state = {
-                "author": "", "publisher": "", "language": "", "genre": "",
-                "year": "", "series_volume": "",
-            }
-            book_chapters = [{
-                "chapter_id": "chapter-001", "chapter_number": 1,
-                "chapter_title": "The Arrival", "chapter_revision": "revision-001",
-                "text": chapter.text, "current_passages": [], "current_assignments": [],
-            }]
 
             class _RefreshBridge:
-                _character_workbook_refresh_after_segmentation = (
-                    host.PremiumV2Bridge._character_workbook_refresh_after_segmentation
-                )
+                _character_workbook_refresh_save = host.PremiumV2Bridge._character_workbook_refresh_save
 
-                def _character_workbook_book_snapshot(self, _project):
-                    return state, "Silver Archive", book_chapters
-
-                def _character_library_bootstrap(self):
-                    return None
+                def __init__(self):
+                    self._character_workbook_task_lock = threading.RLock()
+                    self._character_workbook_tasks = {
+                        "refresh-task": {
+                            "state": "completed",
+                            "result": {
+                                "refresh_pending": True,
+                                "original_path": str(original),
+                                "default_path": str(original),
+                                "_workbook_bytes": b"refreshed workbook",
+                                "series": "Silver Archive",
+                                "gpt_assignments_carried": 0,
+                            },
+                        }
+                    }
 
                 def _character_workbook_dialog_parent(self):
                     return None
 
             bridge = _RefreshBridge()
-            with (
-                patch.object(host, "list_reusable_characters", return_value=[]),
-                patch.object(
-                    host, "refresh_complete_book_character_workbook_bytes",
-                    return_value=(b"refreshed workbook", {"gpt_assignments_carried": 0}),
-                ),
-                patch.object(host.QFileDialog, "getSaveFileName", return_value=(str(original), "")),
+            with patch.object(
+                host.QFileDialog, "getSaveFileName",
+                return_value=(str(original), "Excel Workbook (*.xlsx)"),
             ):
                 with self.assertRaisesRegex(ValueError, "original GPT-completed workbook is protected"):
-                    bridge._character_workbook_refresh_after_segmentation(
-                        project, {"schema_version": 2}, str(original)
-                    )
+                    bridge._character_workbook_refresh_save({"task_id": "refresh-task"})
 
             self.assertEqual(original.read_bytes(), original_bytes)
             self.assertEqual(list(folder.iterdir()), [original])
