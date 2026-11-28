@@ -2253,7 +2253,7 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
                 ["Mira"],
                 "A character supported only by the excluded chapter must not be imported.",
             )
-            skipped = next(row for row in plan["chapters"] if row["chapter_id"] == "chapter-002")
+            skipped = next(row for row in plan["chapter_assignments"] if row["chapter_id"] == "chapter-002")
             self.assertFalse(skipped["source_verified"])
             self.assertEqual(skipped["assignments"], [])
             self.assertEqual(diagnostics["source_mismatch_issue_count"], 1)

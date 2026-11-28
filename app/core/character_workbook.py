@@ -2922,7 +2922,7 @@ def plan_complete_book_character_workbook_import(
             registry_rows=registry_rows,
             project_characters=project_characters,
             chapter_id=chapter_id,
-            chapter_revision=_clean(reference.get("chapter_revision")),
+            chapter_revision=active_revision,
             current_passages=passages,
             current_assignments=assignments,
             deleted_registry_rows=deleted_registry_rows,
