@@ -529,6 +529,8 @@ class PremiumV2Bridge(QObject):
         # Serialize review-skip writes with the character-analysis worker's final
         # reconciliation so a click during a long analysis cannot be overwritten.
         self._character_review_state_lock = threading.RLock()
+        self._character_workbook_task_lock = threading.RLock()
+        self._character_workbook_tasks: dict[str, dict[str, Any]] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._history: dict[str, dict[str, Any]] = {}
         self._performance_history: list[dict[str, Any]] = []
@@ -620,8 +622,9 @@ class PremiumV2Bridge(QObject):
                 "character.analysis.status": self._character_analysis_status,
                 "character.workbook.prompt.copy": self._character_workbook_prompt_copy,
                 "character.workbook.export": self._character_workbook_export,
-                "character.workbook.import.preview": self._character_workbook_import_preview,
-                "character.workbook.import.commit": self._character_workbook_import_commit,
+                "character.workbook.import.preview": self._character_workbook_import_preview_start,
+                "character.workbook.import.commit": self._character_workbook_import_commit_start,
+                "character.workbook.import.task.get": self._character_workbook_import_task_get,
                 "character_library.list": self._character_library_list,
                 "character_library.deleted.list": self._character_library_deleted_list,
                 "character_library.restore": self._character_library_restore,
@@ -5911,6 +5914,182 @@ class PremiumV2Bridge(QObject):
             "series": series,
             **summary,
         }
+
+    def _queue_character_workbook_task(self, task_type: str, title: str, description: str, worker):
+        """Run workbook preflight/commit off the Qt bridge thread and publish live job progress."""
+        project = self._active_project()
+        with self._character_workbook_task_lock:
+            active = [
+                row for row in self._character_workbook_tasks.values()
+                if str(row.get("state") or "").casefold() in {"queued", "running"}
+            ]
+            if active:
+                raise RuntimeError("A Character Studio workbook operation is already running. Its progress is available in the current import window.")
+            job_id = self._new_job(
+                "character-workbook-import", title, description, project=project
+            )
+            self._character_workbook_tasks[job_id] = {
+                "job_id": job_id, "task_type": task_type, "state": "queued",
+                "progress": 0, "stage": "Queued", "message": "Waiting to start",
+                "result": None, "error": None, "updated_at": self._now(),
+            }
+        self._job_update(
+            job_id, state="running", started_at=self._now(), progress=2,
+            stage="Starting workbook operation",
+            message="The workbook is being processed in a background worker. The app remains responsive.",
+        )
+        with self._character_workbook_task_lock:
+            task = self._character_workbook_tasks[job_id]
+            task.update({
+                "state": "running", "progress": 2, "stage": "Starting workbook operation",
+                "message": "The workbook is being processed in a background worker. The app remains responsive.",
+                "updated_at": self._now(),
+            })
+
+        def report(progress_value: int | float, stage: str, message: str) -> None:
+            try:
+                progress = max(0, min(99, int(float(progress_value))))
+            except (TypeError, ValueError, OverflowError):
+                progress = 0
+            stage_text = str(stage or "Working").strip()[:120]
+            message_text = str(message or "Workbook operation is running.").strip()[:500]
+            with self._character_workbook_task_lock:
+                current = self._character_workbook_tasks.get(job_id)
+                if current is None or current.get("state") != "running":
+                    return
+                current.update({
+                    "progress": progress, "stage": stage_text,
+                    "message": message_text, "updated_at": self._now(),
+                })
+            self._job_update(
+                job_id, state="running", progress=progress,
+                stage=stage_text, message=message_text,
+            )
+
+        def run() -> None:
+            try:
+                result = worker(report)
+                if not isinstance(result, dict):
+                    raise RuntimeError("The workbook worker returned an invalid result.")
+                cancelled = bool(result.get("cancelled"))
+                final_state = "cancelled" if cancelled else "completed"
+                final_stage = "Workbook operation cancelled" if cancelled else "Workbook operation complete"
+                final_message = (
+                    "No workbook changes were committed." if cancelled
+                    else "The workbook result is ready. Review its status before continuing."
+                )
+                with self._character_workbook_task_lock:
+                    current = self._character_workbook_tasks.get(job_id)
+                    if current is not None:
+                        current.update({
+                            "state": final_state, "progress": 100,
+                            "stage": final_stage, "message": final_message,
+                            "result": result, "error": None, "updated_at": self._now(),
+                        })
+                self._job_update(
+                    job_id, state=final_state, progress=100,
+                    stage=final_stage, message=final_message,
+                    result={"task_id": job_id, "result_available": True, "task_type": task_type},
+                    error=None, recoverable=False,
+                )
+            except Exception as exc:
+                log.exception("Background Character Studio workbook %s failed", task_type)
+                error_message = str(exc) or "The workbook operation failed."
+                with self._character_workbook_task_lock:
+                    current = self._character_workbook_tasks.get(job_id)
+                    if current is not None:
+                        current.update({
+                            "state": "failed", "progress": 100,
+                            "stage": "Workbook operation failed",
+                            "message": "No success is being reported. Review the error and retry after resolving it.",
+                            "result": None, "error": error_message, "updated_at": self._now(),
+                        })
+                try:
+                    self._job_update(
+                        job_id, state="failed", progress=100,
+                        stage="Workbook operation failed",
+                        message="No success is being reported. Review the error and retry after resolving it.",
+                        error={"code": "character_workbook_operation_failed", "message": error_message},
+                        recoverable=True,
+                    )
+                except Exception:
+                    log.exception("Could not publish failed Character Studio workbook job %s", job_id)
+
+        try:
+            threading.Thread(
+                target=run, daemon=True, name="RyuCharacterWorkbook-" + task_type
+            ).start()
+        except Exception as exc:
+            with self._character_workbook_task_lock:
+                task = self._character_workbook_tasks.get(job_id)
+                if task is not None:
+                    task.update({
+                        "state": "failed", "progress": 100,
+                        "stage": "Could not start workbook worker",
+                        "message": str(exc), "error": str(exc), "updated_at": self._now(),
+                    })
+            self._job_update(
+                job_id, state="failed", progress=100,
+                stage="Could not start workbook worker",
+                message="The workbook was not processed.",
+                error={"code": "character_workbook_worker_start_failed", "message": str(exc)},
+                recoverable=True,
+            )
+        return {"background": True, "job_id": job_id, "task_type": task_type}
+
+    def _character_workbook_import_preview_start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Choose the workbook on the GUI thread, then queue all parsing and planning work."""
+        requested_path = str(payload.get("path") or "").strip() if isinstance(payload, dict) else ""
+        if requested_path:
+            selected_path = str(Path(requested_path).expanduser())
+            initial_selection = False
+        else:
+            selected_path, _ = QFileDialog.getOpenFileName(
+                self._character_workbook_dialog_parent(), "Import GPT Character Workbook",
+                str(Path.home()), "Excel Workbook (*.xlsx)",
+                options=QFileDialog.Option.DontUseNativeDialog,
+            )
+            if not selected_path:
+                return {"cancelled": True}
+            initial_selection = True
+        candidate = Path(selected_path).expanduser()
+        if not candidate.is_file() or candidate.suffix.casefold() != ".xlsx":
+            raise ValueError("Choose an existing completed Character Studio .xlsx workbook.")
+        worker_payload = {"path": str(candidate.resolve()), "_initial_selection": initial_selection}
+        return self._queue_character_workbook_task(
+            "preview", "Review GPT Character Workbook",
+            "Read the completed workbook, compare source passages and prepare a safe assignment review.",
+            lambda report: self._character_workbook_import_preview({
+                **worker_payload, "_progress_callback": report,
+            }),
+        )
+
+    def _character_workbook_import_commit_start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Queue a confirmed workbook commit so the UI bridge can continue repainting."""
+        worker_payload = dict(payload or {})
+        return self._queue_character_workbook_task(
+            "commit", "Import Verified GPT Character Entries",
+            "Revalidate the reviewed workbook and persist only its verified identities and source assignments.",
+            lambda report: self._character_workbook_import_commit({
+                **worker_payload, "_progress_callback": report,
+            }),
+        )
+
+    def _character_workbook_import_task_get(self, payload: dict[str, Any]) -> dict[str, Any]:
+        job_id = str((payload or {}).get("job_id") or "").strip()
+        if not job_id:
+            raise ValueError("A workbook task ID is required.")
+        with self._character_workbook_task_lock:
+            task = self._character_workbook_tasks.get(job_id)
+            if not isinstance(task, dict):
+                raise ValueError("The workbook task is no longer available in this app session.")
+            return {
+                "job_id": job_id, "task_type": task.get("task_type"),
+                "state": task.get("state"), "progress": task.get("progress", 0),
+                "stage": task.get("stage"), "message": task.get("message"),
+                "result": task.get("result"), "error": task.get("error"),
+                "updated_at": task.get("updated_at"),
+            }
 
     def _character_workbook_import_preview(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Select or revalidate a GPT workbook without changing saved data."""
