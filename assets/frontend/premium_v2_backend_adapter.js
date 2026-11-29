@@ -722,11 +722,11 @@
       chapterNav = document.createElement('div');
       chapterNav.id = 'aiChapterNavigator';
       chapterNav.className = 'ryu-ai-chapter-navigator';
-      chapterNav.style.cssText = 'display:grid;gap:6px;max-height:230px;overflow:auto;margin:0 0 12px;padding-right:3px;';
+      // Layout and independent scrolling are supplied by installCharacterStudioStyles().
       queue.parentElement?.insertBefore(chapterNav, queue);
     }
     if (chapterNav) {
-      const priorScroll = chapterNav.scrollTop;
+      const priorScroll = chapterNav.querySelector('[data-ai-chapter-list]')?.scrollTop || 0;
       const chapterFilter = String(window.ryuPremiumAiChapterFilter || '').trim().toLocaleLowerCase();
       const statusFilter = String(window.ryuPremiumAiChapterStatusFilter || 'all');
       const chapterButtons = chapters.map(chapter => {
@@ -776,16 +776,21 @@
         '<option value="' + value + '"' + (statusFilter === value ? ' selected' : '') + '>' + label + '</option>'
       ).join('');
       chapterNav.innerHTML =
-        '<div class="ryu-character-subsection">Chapters · select to review</div>' +
-        '<label style="display:grid;gap:4px"><span class="muted">Search chapter number or title</span>' +
-        '<input type="search" data-ai-chapter-filter aria-label="Search chapters by number or title" placeholder="Search chapters…" value="' +
-        esc(String(window.ryuPremiumAiChapterFilter || '')) + '" style="width:100%;min-width:0"></label>' +
-        '<label style="display:grid;gap:4px"><span class="muted">Filter by review status</span>' +
-        '<select data-ai-chapter-status-filter aria-label="Filter chapters by review status" style="width:100%;min-width:0">' +
-        statusOptions + '</select></label>' +
-        (chapterButtons || '<div class="ryu-character-empty">No chapters are loaded.</div>') +
-        '<div data-ai-chapter-filter-empty hidden class="ryu-character-empty">No chapters match these filters.</div>';
-      chapterNav.scrollTop = priorScroll;
+        '<div class="ryu-ai-chapter-controls">' +
+          '<div class="ryu-character-subsection">Chapters · select to review</div>' +
+          '<label><span class="muted">Search chapter number or title</span>' +
+          '<input type="search" data-ai-chapter-filter aria-label="Search chapters by number or title" placeholder="Search chapters…" value="' +
+          esc(String(window.ryuPremiumAiChapterFilter || '')) + '"></label>' +
+          '<label><span class="muted">Filter by review status</span>' +
+          '<select data-ai-chapter-status-filter aria-label="Filter chapters by review status">' +
+          statusOptions + '</select></label>' +
+        '</div>' +
+        '<div class="ryu-ai-chapter-list" data-ai-chapter-list>' +
+          (chapterButtons || '<div class="ryu-character-empty">No chapters are loaded.</div>') +
+          '<div data-ai-chapter-filter-empty hidden class="ryu-character-empty">No chapters match these filters.</div>' +
+        '</div>';
+      const chapterList = chapterNav.querySelector('[data-ai-chapter-list]');
+      if (chapterList) chapterList.scrollTop = priorScroll;
       if (!chapterNav.dataset.liveBound) {
         chapterNav.dataset.liveBound = '1';
         const applyChapterFilters = () => {
@@ -825,6 +830,13 @@
           renderDialogueReview();
         });
       }
+    }
+    if (queue && !queue.parentElement?.querySelector('[data-ai-passage-list-heading]')) {
+      const passageHeading = document.createElement('div');
+      passageHeading.className = 'ryu-ai-passage-list-heading';
+      passageHeading.dataset.aiPassageListHeading = '1';
+      passageHeading.textContent = 'Passages to review';
+      queue.parentElement?.insertBefore(passageHeading, queue);
     }
     const renderSignature = JSON.stringify([
       characterAnalysisStatus.analyzed, selectedChapter?.number, queueSignature, visibleCount, items.map(item => [
@@ -4346,7 +4358,31 @@
       '#characters .ai-sentence.confirmed-outsourced{background:rgba(238,242,248,.055)!important;border-color:rgba(224,231,242,.24)!important;border-left-color:rgba(225,232,242,.72)!important;}' +
       '#characters .ai-sentence.confirmed-ai.active,#characters .ai-sentence.confirmed-manual.active,#characters .ai-sentence.confirmed-outsourced.active{outline:2px solid rgba(255,255,255,.65)!important;outline-offset:1px;}' +
       '#aiPredictionModal .ai-prediction-modal{width:min(640px,calc(100vw - 32px));height:min(680px,82vh);max-height:min(82vh,760px);overflow:auto;}' +
-      '#aiPredictionModal .selected-dialogue-preview{margin-bottom:12px;min-height:64px;display:flex;align-items:center;line-height:1.6;}';
+      '#aiPredictionModal .selected-dialogue-preview{margin-bottom:12px;min-height:64px;display:flex;align-items:center;line-height:1.6;}' +
+      // Keep chapter search and status controls visible while the chapter list scrolls independently.
+      '#characters .ai-layout{grid-template-columns:minmax(300px,340px) minmax(0,1fr);align-items:stretch;gap:16px;}' +
+      '#characters .ai-queue-panel,#characters .ai-story{box-sizing:border-box;height:clamp(620px,78vh,1100px);min-height:0;}' +
+      '#characters .ai-queue-panel{display:flex;flex-direction:column;overflow:hidden;}' +
+      '#characters .ai-queue-panel>.char-panel-title{flex:0 0 auto;}' +
+      '#characters .ryu-ai-chapter-navigator{display:grid;grid-template-rows:auto minmax(0,1fr);gap:9px;min-height:0;max-height:min(52vh,480px);flex:0 0 auto;overflow:hidden;margin:0 0 10px;padding:0 0 10px;border-bottom:1px solid var(--border,rgba(255,255,255,.1));}' +
+      '#characters .ryu-ai-chapter-controls{display:grid;gap:8px;min-width:0;padding:0 0 10px;border-bottom:1px solid var(--border,rgba(255,255,255,.08));}' +
+      '#characters .ryu-ai-chapter-controls .ryu-character-subsection{margin:0;padding:0;border:0;}' +
+      '#characters .ryu-ai-chapter-controls label{display:grid;gap:4px;min-width:0;}' +
+      '#characters .ryu-ai-chapter-controls label>span{font-size:11px;line-height:1.3;}' +
+      '#characters .ryu-ai-chapter-controls input,#characters .ryu-ai-chapter-controls select{width:100%;min-width:0;max-width:100%;box-sizing:border-box;}' +
+      '#characters .ryu-ai-chapter-list{display:grid;grid-auto-rows:max-content;align-content:start;gap:8px;min-height:250px;max-height:min(38vh,360px);overflow-x:hidden;overflow-y:auto;padding:2px 5px 3px 0;scrollbar-gutter:stable;overscroll-behavior:contain;}' +
+      '#characters .ryu-ai-chapter-list>[data-ai-chapter-number]{min-height:86px;padding:11px 12px!important;}' +
+      '#characters .ryu-ai-chapter-list>[data-ai-chapter-number] b{font-size:12px;line-height:1.4;overflow-wrap:anywhere;}' +
+      '#characters .ryu-ai-chapter-list>[data-ai-chapter-number] small{font-size:10px;line-height:1.4;}' +
+      '#characters .ryu-ai-chapter-list>[hidden]{display:none!important;}' +
+      '#characters .ryu-ai-passage-list-heading{flex:0 0 auto;padding:1px 0 7px;border-bottom:1px solid var(--border,rgba(255,255,255,.08));color:var(--gold);font-size:10px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;}' +
+      '#characters .ai-queue-panel>.ai-queue{display:grid;flex:1 1 0;min-height:0;max-height:none;overflow-x:hidden;overflow-y:auto;align-content:start;padding:2px 4px 3px 0;scrollbar-gutter:stable;overscroll-behavior:contain;}' +
+      '#characters .ai-queue-panel>.ai-queue .ai-queue-item{min-width:0;overflow-wrap:anywhere;}' +
+      '#characters .ai-story{display:flex;flex-direction:column;min-width:0;overflow:hidden;}' +
+      '#characters .ai-story>.story-head{flex:0 0 auto;min-width:0;}' +
+      '#characters .ai-story>.ai-document{flex:1 1 auto;width:100%;min-width:0;min-height:0;height:auto;max-height:none;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;}' +
+      '@media(max-width:1100px){#characters .ai-layout{grid-template-columns:minmax(0,1fr);align-items:stretch;}#characters .ai-queue-panel,#characters .ai-story{height:auto;min-height:0;}#characters .ryu-ai-chapter-navigator{max-height:none;}#characters .ryu-ai-chapter-list{min-height:240px;max-height:360px;}#characters .ai-queue-panel>.ai-queue{flex:0 1 auto;min-height:180px;max-height:440px;}#characters .ai-story>.ai-document{flex:none;height:min(76vh,900px);min-height:520px;}}' +
+      '@media(max-height:760px) and (min-width:1101px){#characters .ai-queue-panel,#characters .ai-story{height:620px;}#characters .ryu-ai-chapter-navigator{max-height:390px;}#characters .ryu-ai-chapter-list{min-height:210px;max-height:280px;}}';
     document.head.appendChild(style);
   }
   function ensureAssignedAudioProfileControls() {
