@@ -1894,7 +1894,10 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
                     return None, "the uniquely located text maps to more than one current passage; automatic rebasing is ambiguous"
                 return None, "the exact text occurs once, but it does not match one complete current passage boundary"
 
-            return None, "the exact source text is no longer present in the active chapter"
+            return None, (
+                "does not match the active chapter's exact source text at its recorded offsets, "
+                "and no unique exact-text reanchor was found (the original source text is no longer present)"
+            )
 
         # Without the active chapter text there is no safe way to search for a
         # relocated passage. Retain the legacy strict revision/offset behaviour.
@@ -2993,6 +2996,19 @@ def plan_complete_book_character_workbook_import(
                 "exclusion_reasons": list(chapter_source_issues[chapter_id]),
             })
             continue
+
+        if chapter_id in chapter_source_changes:
+            reasons = ", ".join(chapter_source_changes[chapter_id])
+            issues.append(
+                "Chapter %s (%s) complete source text changed after export (%s). "
+                "The chapter is not whole-source verified: only rows that map to one exact, unique current passage "
+                "may be included in an explicitly confirmed partial import. Unmatched or ambiguous workbook rows are excluded."
+                % (
+                    reference["chapter_number"],
+                    _clean(reference.get("chapter_title")) or "Untitled",
+                    reasons,
+                )
+            )
 
         passages = list(active.get("current_passages") or [])
         assignments = list(active.get("current_assignments") or [])
