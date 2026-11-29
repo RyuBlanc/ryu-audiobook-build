@@ -2899,15 +2899,19 @@ def plan_complete_book_character_workbook_import(
             raise ValueError("A Dialogue Split Corrections row references an unknown chapter.")
         split_rows_by_chapter[chapter_id].append(row)
 
-    # Identify chapters whose exported identity and complete source context still
-    # match. Passage-level matching below remains exact; this book-level check only
-    # decides whether a chapter is eligible to participate in the import at all.
+    # Stable chapter identity is a hard boundary. A changed chapter body is
+    # not, by itself, a reason to discard every GPT assignment in that chapter:
+    # the passage-level resolver below may still prove an exact, unique source
+    # match inside the active chapter. Record body drift for diagnostics and keep
+    # it out of the broad Third Person fallback signal until individual rows pass.
     chapter_source_issues = {}
+    chapter_source_changes = {}
     source_compatible_chapter_ids = set()
     for reference in references:
         chapter_id = _clean(reference.get("chapter_id"))
         active = current_by_id[chapter_id]
-        reasons = []
+        identity_reasons = []
+        source_reasons = []
         try:
             identity_matches = (
                 int(active.get("chapter_number") or 0) == int(reference["chapter_number"])
@@ -2916,14 +2920,16 @@ def plan_complete_book_character_workbook_import(
         except (TypeError, ValueError, OverflowError):
             identity_matches = False
         if not identity_matches:
-            reasons.append("chapter number or title changed")
+            identity_reasons.append("chapter number or title changed")
         active_text = str(active.get("text") or "")
         if sha256(active_text.encode("utf-8")).hexdigest() != _clean(reference.get("context_sha256")):
-            reasons.append("complete source text changed")
+            source_reasons.append("complete source text changed")
         if len(re.findall(r"\S+", active_text)) != int(reference.get("word_count") or 0):
-            reasons.append("source word count changed")
-        if reasons:
-            chapter_source_issues[chapter_id] = reasons
+            source_reasons.append("source word count changed")
+        if identity_reasons:
+            chapter_source_issues[chapter_id] = identity_reasons
+        elif source_reasons:
+            chapter_source_changes[chapter_id] = source_reasons
         else:
             source_compatible_chapter_ids.add(chapter_id)
 
@@ -2991,9 +2997,10 @@ def plan_complete_book_character_workbook_import(
 
         passages = list(active.get("current_passages") or [])
         assignments = list(active.get("current_assignments") or [])
-        # Passage IDs/counts can change when dialogue classification is corrected.
-        # The complete source text and stable chapter identity were verified above;
-        # every workbook row is then rebased only by its unique exact text + span.
+        # Passage IDs, offsets and even surrounding chapter text can change.
+        # Every assignment is still required to match one exact complete passage
+        # at a unique location in this stable chapter; no fuzzy or partial mapping
+        # is accepted by the row-level resolver.
         active_text = str(active.get("text") or "")
         active_number = int(active.get("chapter_number") or reference["chapter_number"])
         active_title = _clean(active.get("chapter_title"))
@@ -3080,7 +3087,10 @@ def plan_complete_book_character_workbook_import(
             "chapter_revision": active_revision,
             "passage_count": len(passages),
             "assignments": [],
-            "source_verified": True,
+            "source_verified": not bool(chapter_source_changes.get(chapter_id)),
+            "source_text_changed": bool(chapter_source_changes.get(chapter_id)),
+            "source_change_reasons": list(chapter_source_changes.get(chapter_id) or []),
+            "passage_matching": "exact_unique_source_spans",
         }
         for assignment in plan.get("assignments") or []:
             imported = dict(assignment)
@@ -3174,6 +3184,7 @@ def plan_complete_book_character_workbook_import(
         "narration_reclassifications": len(passage_reclassifications),
         "characters_in_register": len(identity_plan),
         "chapters": len(chapter_plans),
+        "chapters_with_source_changes": len(chapter_source_changes),
         "unresolved_dialogue_passages": sum("no confirmed character assignment" in issue for issue in issues),
         "saved_assignments_replaced": len(superseded_assignments),
         "passage_reclassifications": len(passage_reclassifications),
