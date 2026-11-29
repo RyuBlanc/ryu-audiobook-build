@@ -1210,19 +1210,44 @@ def read_character_workbook(path):
     if workbook_version == 2:
         if info.get("Export Scope") != "complete_book":
             raise ValueError("Version 2 Character Studio workbooks must use the complete-book export scope.")
-        required_complete_book_sheets = {"Chapter Register", "Series Character Reference", "Source Correction History"}
+        required_complete_book_sheets = {"Chapter Register", "Series Character Reference"}
         if not required_complete_book_sheets.issubset(sheets):
             raise ValueError(
-                "The complete-book workbook is missing its Chapter Register, Series Character Reference, "
-                "or Source Correction History sheet. Restore the exported sheets or export a fresh workbook; "
-                "correction history will not be silently discarded."
+                "The complete-book workbook is missing its Chapter Register or Series Character Reference sheet. "
+                "Restore the exported reference sheets before importing."
             )
-        history_headers = {_clean(value) for value in (sheets["Source Correction History"][0] if sheets["Source Correction History"] else [])}
         required_history_headers = {
             "Chapter ID", "Chapter Number", "Chapter Title",
             "Source Passage ID (Before Correction)", "Original Source Text",
             "User-Approved Source Text", "Correction Reason", "Applied At",
         }
+        if "Source Correction History" not in sheets:
+            # Early v2 exports predate the source-correction-history worksheet.
+            # Accept only workbooks whose own metadata does not advertise that newer
+            # contract. A current workbook with a deleted history sheet must still
+            # fail closed rather than silently dropping approved correction examples.
+            legacy_info_rows = _records(sheets["Workbook Info"])
+            legacy_info = {
+                _clean(row.get("Field")): _clean(row.get("Value", ""))
+                for row in legacy_info_rows if _clean(row.get("Field"))
+            }
+            history_was_advertised = bool(
+                _clean(legacy_info.get("GPT Prompt Version"))
+                or "source correction history" in _clean(legacy_info.get("Instructions")).casefold()
+            )
+            if history_was_advertised:
+                raise ValueError(
+                    "The complete-book workbook references Source Correction History but that sheet is missing. "
+                    "Restore the exported sheet; correction history will not be silently discarded."
+                )
+            # No history existed in this legacy workbook schema. Provide an empty
+            # in-memory sheet so downstream parsing has one stable representation.
+            sheets["Source Correction History"] = [[
+                "Chapter ID", "Chapter Number", "Chapter Title",
+                "Source Passage ID (Before Correction)", "Original Source Text",
+                "User-Approved Source Text", "Correction Reason", "Applied At",
+            ]]
+        history_headers = {_clean(value) for value in (sheets["Source Correction History"][0] if sheets["Source Correction History"] else [])}
         if not required_history_headers.issubset(history_headers):
             raise ValueError("The Source Correction History sheet is missing required history columns; restore the exported headers before importing.")
         reference_headers = {_clean(value) for value in (sheets["Series Character Reference"][0] if sheets["Series Character Reference"] else [])}
