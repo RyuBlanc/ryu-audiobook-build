@@ -1824,14 +1824,85 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         source_text = str(row.get("Dialogue Text") or "")
         if row_chapter_id != _clean(chapter_id):
             return None, "belongs to a different chapter"
-        if row_revision != _clean(chapter_revision):
-            return None, "references a different chapter revision"
-        if start_ref < 0 or end_ref <= start_ref or not source_text:
-            return None, "has invalid source text or absolute offsets"
-        if active_chapter_text and active_chapter_text[start_ref:end_ref] != source_text:
-            return None, "does not match the active chapter's exact source text at its recorded offsets"
+        if not source_text:
+            return None, "has no exact source text to reanchor"
 
         current = by_id.get(source_id)
+        reference_span_is_exact = bool(
+            active_chapter_text
+            and start_ref >= 0
+            and end_ref > start_ref
+            and end_ref <= len(active_chapter_text)
+            and active_chapter_text[start_ref:end_ref] == source_text
+        )
+
+        # First preserve the strongest, original mapping: the saved offsets
+        # still identify the exact text and exactly one current passage.
+        if reference_span_is_exact:
+            candidates = [
+                candidate
+                for candidate in current_by_span_text.get((start_ref, end_ref, source_text), [])
+                if _clean(candidate.get("chapter_id") or chapter_id) == _clean(chapter_id)
+            ]
+            if len(candidates) == 1:
+                matched = candidates[0]
+                matched_id = _clean(matched.get("passage_id"))
+                if not matched_id:
+                    return None, "matches a source span that has no stable current Passage ID"
+                if matched is current and row_revision == _clean(chapter_revision):
+                    return matched, ""
+                return matched, "rebased"
+            if len(candidates) > 1:
+                return None, "matches more than one current passage at the recorded source offsets; automatic rebasing is ambiguous"
+
+        # Passage segmentation can change while the utterance itself remains
+        # byte-for-byte identical. If the old offsets/ID no longer work, search
+        # only within this same chapter and accept the row only when:
+        #   1. its exact text occurs once in the active chapter; and
+        #   2. one current passage has exactly those newly located boundaries
+        #      and exactly the same text.
+        # This deliberately does not use fuzzy matching, normalized text,
+        # partial containment, or speaker-name similarity.
+        if active_chapter_text:
+            occurrences = []
+            search_from = 0
+            while True:
+                found_at = active_chapter_text.find(source_text, search_from)
+                if found_at < 0:
+                    break
+                occurrences.append(found_at)
+                search_from = found_at + 1
+                if len(occurrences) > 1:
+                    break
+            if len(occurrences) > 1:
+                return None, "the exact dialogue text occurs more than once in this chapter; automatic reanchoring would be ambiguous"
+            if len(occurrences) == 1:
+                anchored_start = occurrences[0]
+                anchored_end = anchored_start + len(source_text)
+                candidates = [
+                    candidate
+                    for candidate in current_by_span_text.get(
+                        (anchored_start, anchored_end, source_text), []
+                    )
+                    if _clean(candidate.get("chapter_id") or chapter_id) == _clean(chapter_id)
+                ]
+                if len(candidates) == 1:
+                    matched = candidates[0]
+                    if not _clean(matched.get("passage_id")):
+                        return None, "matches a source span that has no stable current Passage ID"
+                    return matched, "rebased"
+                if len(candidates) > 1:
+                    return None, "the uniquely located text maps to more than one current passage; automatic rebasing is ambiguous"
+                return None, "the exact text occurs once, but it does not match one complete current passage boundary"
+
+            return None, "the exact source text is no longer present in the active chapter"
+
+        # Without the active chapter text there is no safe way to search for a
+        # relocated passage. Retain the legacy strict revision/offset behaviour.
+        if row_revision != _clean(chapter_revision):
+            return None, "references a different chapter revision"
+        if start_ref < 0 or end_ref <= start_ref:
+            return None, "has invalid source text or absolute offsets"
         if current is not None:
             try:
                 exact_current = (
@@ -1844,26 +1915,17 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
                 exact_current = False
             if exact_current:
                 return current, ""
-            # Passage IDs may be reused by a refreshed classifier. Do not trust
-            # that ID when its current row points at another source span; continue
-            # to the exact chapter/text/offset lookup below and rebase only if it
-            # identifies one unique current passage.
-
         candidates = current_by_span_text.get((start_ref, end_ref, source_text), [])
         candidates = [
             candidate for candidate in candidates
             if _clean(candidate.get("chapter_id") or chapter_id) == _clean(chapter_id)
         ]
         if len(candidates) == 1:
-            current = candidates[0]
-            current_id = _clean(current.get("passage_id"))
-            if not current_id:
-                return None, "matches a source span that has no stable current Passage ID"
-            return current, "rebased"
+            return candidates[0], "rebased"
         if len(candidates) > 1:
             return None, "matches more than one current passage at the same source offsets; automatic rebasing is ambiguous"
         if current is not None:
-            return None, "has a current Passage ID for a different source span and no unique exact source-text/offset match exists"
+            return None, "has a current Passage ID for a different source span and no exact source-text match exists"
         return None, "no current passage has the same exact source text and offsets"
 
     seen_source_ids = set()
