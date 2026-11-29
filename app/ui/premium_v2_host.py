@@ -7291,6 +7291,7 @@ class PremiumV2Bridge(QObject):
                     )
                 ),
                 "existing_assignments_preserved": len(plan.get("preserved_assignments") or []),
+                "source_passages_reanchored": len(plan.get("passage_rebases") or []),
                 "narration_reclassifications": len(plan.get("passage_reclassifications") or []),
                 "saved_assignments_replaced": len(plan.get("superseded_assignments") or []),
                 "text_corrections_applied": text_corrections_applied,
