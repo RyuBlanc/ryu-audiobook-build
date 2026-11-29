@@ -3444,3 +3444,174 @@ class StageFRealWorkbookRegressionTests(unittest.TestCase):
         self.assertFalse(plan["ready"])
         self.assertEqual(plan["superseded_assignments"], [])
         self.assertTrue(any("not fully covered by exact current source passages" in issue for issue in plan["issues"]))
+
+
+class CharacterWorkbookUniqueTextReanchorTests(unittest.TestCase):
+    def test_complete_book_import_rebases_unique_exact_dialogue_after_id_offset_and_revision_change(self):
+        with tempfile.TemporaryDirectory(prefix="ryu-unique-dialogue-reanchor-") as tmp:
+            fixture = CharacterWorkbookRoundTripTests()
+            _path, chapters, _passages, document = fixture._complete_book_fixture(Path(tmp))
+            document["characters"] = [{
+                "full_name": "Ruija", "aliases": [], "version": "",
+                "notes": "Speaker identity supplied by the completed workbook.",
+                "included_in_book": True,
+            }]
+
+            first_dialogue = next(
+                row for row in document["dialogue_rows"]
+                if row.get("Passage ID") == "p1-dialogue"
+            )
+            original_start = int(float(first_dialogue["Start (Reference)"]))
+            original_end = int(float(first_dialogue["End (Reference)"]))
+            first_dialogue["Passage ID"] = "retired-p1-dialogue-id"
+            first_dialogue["Chapter Revision (Reference)"] = "older-segmentation-revision"
+            first_dialogue["Start (Reference)"] = original_start + 1
+            first_dialogue["End (Reference)"] = original_end + 1
+
+            for row in document["dialogue_rows"]:
+                if str(row.get("Passage Type") or "").casefold() == "dialogue":
+                    row["GPT Assigned Character"] = "Ruija"
+                    row["GPT Confidence (0–1)"] = "0.97"
+
+            plan = plan_complete_book_character_workbook_import(
+                document,
+                series="Silver Archive",
+                book_title="The Silver Archive",
+                registry_rows=[],
+                project_characters=[],
+                current_chapters=chapters,
+            )
+
+            self.assertTrue(plan["ready"], plan["issues"])
+            rebased = [
+                row for row in plan["passage_rebases"]
+                if row.get("workbook_passage_id") == "retired-p1-dialogue-id"
+            ]
+            self.assertEqual(len(rebased), 1)
+            self.assertEqual(rebased[0]["current_passage_id"], "p1-dialogue")
+            self.assertEqual(rebased[0]["chapter_id"], "chapter-001")
+            self.assertEqual(rebased[0]["start"], original_start)
+            self.assertEqual(rebased[0]["end"], original_end)
+
+            first_assignment = next(
+                row for row in plan["assignments"]
+                if row.get("passage_id") == "p1-dialogue"
+            )
+            self.assertEqual(first_assignment["speaker"], "Ruija")
+            self.assertEqual(first_assignment["text"], "“Mira, listen!”")
+
+    def test_unique_text_reanchor_refuses_repeated_exact_dialogue(self):
+        dialogue = "“Ruija, wait!”"
+        source = dialogue + "\nThe corridor was quiet.\n" + dialogue
+        first_start = source.find(dialogue)
+        second_start = source.find(dialogue, first_start + 1)
+        revision = "active-revision"
+        document = {
+            "schema_version": 1,
+            "info": {
+                "Series Name": "Silver Archive",
+                "Book Title": "The Silver Archive",
+                "Chapter ID": "chapter-001",
+                "Chapter Revision": revision,
+            },
+            "_active_chapter_text": source,
+            "characters": [{
+                "full_name": "Ruija", "aliases": [], "version": "",
+                "notes": "", "included_in_book": True,
+            }],
+            "dialogue_rows": [{
+                "Passage ID": "retired-dialogue-id",
+                "Chapter ID": "chapter-001",
+                "Chapter Revision (Reference)": "older-revision",
+                "Passage Type": "Dialogue",
+                "Dialogue Text": dialogue,
+                "GPT Assigned Character": "Ruija",
+                "GPT Confidence (0–1)": "0.97",
+                "Start (Reference)": 1,
+                "End (Reference)": 1 + len(dialogue),
+            }],
+        }
+        passages = [
+            {
+                "passage_id": "current-dialogue-1", "chapter_id": "chapter-001",
+                "chapter_number": 1, "chapter_title": "The Opening",
+                "chapter_revision": revision, "start": first_start,
+                "end": first_start + len(dialogue), "text": dialogue,
+                "kind": "character_dialogue",
+            },
+            {
+                "passage_id": "current-dialogue-2", "chapter_id": "chapter-001",
+                "chapter_number": 1, "chapter_title": "The Opening",
+                "chapter_revision": revision, "start": second_start,
+                "end": second_start + len(dialogue), "text": dialogue,
+                "kind": "character_dialogue",
+            },
+        ]
+
+        plan = plan_character_workbook_import(
+            document, series="Silver Archive", book_title="The Silver Archive",
+            registry_rows=[], project_characters=[], chapter_id="chapter-001",
+            chapter_revision=revision, current_passages=passages,
+            current_assignments=[],
+        )
+
+        self.assertFalse(plan["ready"])
+        self.assertEqual(plan["assignments"], [])
+        self.assertTrue(any(
+            "occurs more than once" in issue for issue in plan["issues"]
+        ))
+
+    def test_unique_text_reanchor_refuses_text_that_is_not_a_complete_current_passage(self):
+        dialogue = "“Ruija, wait!”"
+        source = "Someone called. " + dialogue + " The corridor was quiet."
+        revision = "active-revision"
+        document = {
+            "schema_version": 1,
+            "info": {
+                "Series Name": "Silver Archive",
+                "Book Title": "The Silver Archive",
+                "Chapter ID": "chapter-001",
+                "Chapter Revision": revision,
+            },
+            "_active_chapter_text": source,
+            "characters": [{
+                "full_name": "Ruija", "aliases": [], "version": "",
+                "notes": "", "included_in_book": True,
+            }],
+            "dialogue_rows": [{
+                "Passage ID": "retired-dialogue-id",
+                "Chapter ID": "chapter-001",
+                "Chapter Revision (Reference)": "older-revision",
+                "Passage Type": "Dialogue",
+                "Dialogue Text": dialogue,
+                "GPT Assigned Character": "Ruija",
+                "GPT Confidence (0–1)": "0.97",
+                "Start (Reference)": 1,
+                "End (Reference)": 1 + len(dialogue),
+            }],
+        }
+        passages = [{
+            "passage_id": "current-merged-passage",
+            "chapter_id": "chapter-001",
+            "chapter_number": 1,
+            "chapter_title": "The Opening",
+            "chapter_revision": revision,
+            "start": 0,
+            "end": len(source),
+            "text": source,
+            "kind": "character_dialogue",
+        }]
+
+        plan = plan_character_workbook_import(
+            document, series="Silver Archive", book_title="The Silver Archive",
+            registry_rows=[], project_characters=[], chapter_id="chapter-001",
+            chapter_revision=revision, current_passages=passages,
+            current_assignments=[],
+        )
+
+        self.assertFalse(plan["ready"])
+        self.assertEqual(plan["assignments"], [])
+        self.assertTrue(any(
+            "does not match one complete current passage boundary" in issue
+            for issue in plan["issues"]
+        ))
