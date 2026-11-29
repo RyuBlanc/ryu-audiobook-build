@@ -1781,10 +1781,9 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         stale_assignment_reviewed.add(key)
         return True
 
-    # Passage IDs are generated from the detected dialogue/narration structure.
-    # A classifier update can legitimately replace an ID without changing the
-    # chapter text. Rebase only when the workbook's chapter, full source text,
-    # and absolute source offsets identify exactly one current passage.
+    # Passage IDs and offsets can become stale after resegmentation or source edits.
+    # Rebase only when the row belongs to this stable chapter and its exact text
+    # uniquely identifies one complete, exact current passage.
     current_by_span_text = {}
     for passage in current_passages:
         if not isinstance(passage, dict):
@@ -2212,8 +2211,8 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
             continue
         source_pid = _clean(row.get("Passage ID"))
         # Do not fall back to Passage ID alone. A row may carry a current-looking
-        # ID while failing its exact chapter/revision/offset/source-text match.
-        # Only rows admitted by resolve_workbook_passage() may create assignments.
+        # ID while failing its exact chapter and source-span checks. Only rows
+        # admitted by resolve_workbook_passage() may create assignments.
         pid = workbook_source_to_current.get(source_pid, "")
         if not pid:
             # The mapping failure is recorded during the preflight pass above.
@@ -2226,8 +2225,8 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         if not current:
             issues.append("Current passage %s disappeared during workbook preflight." % pid)
             continue
-        # resolve_workbook_passage() already verified chapter, revision, exact
-        # source text and absolute offsets before the row reached this loop.
+        # resolve_workbook_passage() already verified the stable chapter identity,
+        # exact source text and one complete current passage boundary.
         workbook_type = _clean(row.get("Passage Type")).casefold()
         source_is_narration = _key(current.get("kind")) == "narration"
         row_issue_count_before = len(issues)
@@ -3117,7 +3116,7 @@ def plan_complete_book_character_workbook_import(
     # A partial import must not create identities whose only source support lies
     # in excluded chapters. Use exact-mapped speaker rows, including unchanged
     # manual assignments where the planner correctly has no new assignment delta.
-    if chapter_source_issues:
+    if chapter_source_issues or chapter_source_changes:
         verified_workbook_passage_ids = {
             _clean(mapping.get("workbook_passage_id"))
             for mapping in passage_mappings
