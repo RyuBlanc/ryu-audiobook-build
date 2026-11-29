@@ -327,3 +327,25 @@ process.stdout.write(JSON.stringify(result));
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_ai_review_queue_keeps_chapter_filters_fixed_and_content_panes_scrollable(self):
+        adapter = (ROOT / "assets/frontend/premium_v2_backend_adapter.js").read_text(encoding="utf-8")
+        for token in (
+            'class="ryu-ai-chapter-controls"',
+            'class="ryu-ai-chapter-list" data-ai-chapter-list',
+            'data-ai-chapter-filter',
+            'data-ai-chapter-status-filter',
+            "chapterNav.querySelector('[data-ai-chapter-list]')?.scrollTop || 0",
+            "chapterNav.querySelector('[data-ai-chapter-list]').scrollTop = priorScroll",
+            "chapterNav.addEventListener('input'",
+            "chapterNav.addEventListener('change'",
+            "chapterNav.addEventListener('click'",
+            "ryu-ai-passage-list-heading",
+            "#characters .ryu-ai-chapter-list",
+            "min-height:250px",
+            "#characters .ai-queue-panel>.ai-queue",
+            "#characters .ai-story>.ai-document",
+            "overflow-y:auto",
+            "height:clamp(620px,78vh,1100px)",
+        ):
+            self.assertIn(token, adapter)
