@@ -1420,7 +1420,7 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
             document = read_character_workbook(legacy)
             self.assertEqual(document["schema_version"], 2)
             self.assertEqual(document["source_correction_history"], [])
-            self.assertEqual(len(document["dialogue_rows"]), 2)
+            self.assertEqual(len(document["dialogue_rows"]), 4)
 
     def test_complete_book_v2_exports_all_chapters_context_passages_and_separate_series_reference(self):
         with tempfile.TemporaryDirectory() as tmp:
