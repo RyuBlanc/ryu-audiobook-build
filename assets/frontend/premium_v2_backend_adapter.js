@@ -4685,6 +4685,7 @@
     const gptSpeakerRows = Number(assignmentDiagnostics.dialogue_rows_with_gpt_speakers || 0);
     const mappedSpeakerRows = Number(assignmentDiagnostics.speaker_rows_exactly_mapped || 0);
     const unmappedSpeakerRows = Number(assignmentDiagnostics.speaker_rows_unmapped || 0);
+    const sourcePassagesReanchored = Number(assignmentDiagnostics.source_passages_reanchored || 0);
     const workbookDialogueRows = Number(assignmentDiagnostics.dialogue_rows || 0);
     const registerEntries = Number(assignmentDiagnostics.character_register_entries ?? partialSummary.characters ?? 0);
     const canPartialImport = preview?.partial_ready === true &&
@@ -4694,6 +4695,7 @@
       ? '<button type="button" class="btn" data-workbook-import-partial>Import verified entries · ' +
         Number(partialSummary.dialogue_assignments || 0) + ' new assignments · ' +
         preservedAssignments + ' existing assignments preserved · ' +
+        sourcePassagesReanchored + ' source passages reanchored · ' +
         Number(partialSummary.narration_reclassifications || 0) + ' narration reclassifications · ' +
         Number(partialSummary.characters || 0) + ' identities</button>'
       : '';
@@ -4719,6 +4721,7 @@
       ' · GPT speaker rows: ' + gptSpeakerRows +
       ' · Exact source-mapped speaker rows: ' + mappedSpeakerRows +
       ' · Unmapped speaker rows: ' + unmappedSpeakerRows +
+      ' · Source passages reanchored: ' + sourcePassagesReanchored +
       ' · New speaker assignments: ' + verifiedAssignments +
       ' · Existing assignments preserved: ' + preservedAssignments +
       ' · Verified Narration reclassifications: ' + verifiedNarrationReclassifications +
@@ -4916,7 +4919,8 @@
             Number(result.characters_created || 0) + ' new identities · ' +
             Number(result.dialogue_assignments || 0) + ' dialogue speaker assignments added · ' +
             Number(result.existing_assignments_preserved || 0) + ' existing exact assignments preserved · ' +
-            Number(result.narration_reclassifications || 0) + ' Dialogue → Narration reclassifications applied · ' +
+            Number(result.source_passages_reanchored || 0) + ' source passages reanchored · ' +
+            Number(result.narration_reclassifications || 0) + ' Dialogue → Narration reclassifications applied · '
             skipped + ' unresolved item(s) were skipped and left unchanged. Existing manual assignments and voice profiles were preserved.';
           message(confirmation);
           const skippedLines = (Array.isArray(result.skipped_issues) ? result.skipped_issues : [])

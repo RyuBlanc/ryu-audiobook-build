@@ -1781,10 +1781,9 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         stale_assignment_reviewed.add(key)
         return True
 
-    # Passage IDs are generated from the detected dialogue/narration structure.
-    # A classifier update can legitimately replace an ID without changing the
-    # chapter text. Rebase only when the workbook's chapter, full source text,
-    # and absolute source offsets identify exactly one current passage.
+    # Passage IDs and offsets can become stale after resegmentation or source edits.
+    # Rebase only when the row belongs to this stable chapter and its exact text
+    # uniquely identifies one complete, exact current passage.
     current_by_span_text = {}
     for passage in current_passages:
         if not isinstance(passage, dict):
@@ -1824,14 +1823,88 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         source_text = str(row.get("Dialogue Text") or "")
         if row_chapter_id != _clean(chapter_id):
             return None, "belongs to a different chapter"
-        if row_revision != _clean(chapter_revision):
-            return None, "references a different chapter revision"
-        if start_ref < 0 or end_ref <= start_ref or not source_text:
-            return None, "has invalid source text or absolute offsets"
-        if active_chapter_text and active_chapter_text[start_ref:end_ref] != source_text:
-            return None, "does not match the active chapter's exact source text at its recorded offsets"
+        if not source_text:
+            return None, "has no exact source text to reanchor"
 
         current = by_id.get(source_id)
+        reference_span_is_exact = bool(
+            active_chapter_text
+            and start_ref >= 0
+            and end_ref > start_ref
+            and end_ref <= len(active_chapter_text)
+            and active_chapter_text[start_ref:end_ref] == source_text
+        )
+
+        # First preserve the strongest, original mapping: the saved offsets
+        # still identify the exact text and exactly one current passage.
+        if reference_span_is_exact:
+            candidates = [
+                candidate
+                for candidate in current_by_span_text.get((start_ref, end_ref, source_text), [])
+                if _clean(candidate.get("chapter_id") or chapter_id) == _clean(chapter_id)
+            ]
+            if len(candidates) == 1:
+                matched = candidates[0]
+                matched_id = _clean(matched.get("passage_id"))
+                if not matched_id:
+                    return None, "matches a source span that has no stable current Passage ID"
+                if matched is current and row_revision == _clean(chapter_revision):
+                    return matched, ""
+                return matched, "rebased"
+            if len(candidates) > 1:
+                return None, "matches more than one current passage at the recorded source offsets; automatic rebasing is ambiguous"
+
+        # Passage segmentation can change while the utterance itself remains
+        # byte-for-byte identical. If the old offsets/ID no longer work, search
+        # only within this same chapter and accept the row only when:
+        #   1. its exact text occurs once in the active chapter; and
+        #   2. one current passage has exactly those newly located boundaries
+        #      and exactly the same text.
+        # This deliberately does not use fuzzy matching, normalized text,
+        # partial containment, or speaker-name similarity.
+        if active_chapter_text:
+            occurrences = []
+            search_from = 0
+            while True:
+                found_at = active_chapter_text.find(source_text, search_from)
+                if found_at < 0:
+                    break
+                occurrences.append(found_at)
+                search_from = found_at + 1
+                if len(occurrences) > 1:
+                    break
+            if len(occurrences) > 1:
+                return None, "the exact dialogue text occurs more than once in this chapter; automatic reanchoring would be ambiguous"
+            if len(occurrences) == 1:
+                anchored_start = occurrences[0]
+                anchored_end = anchored_start + len(source_text)
+                candidates = [
+                    candidate
+                    for candidate in current_by_span_text.get(
+                        (anchored_start, anchored_end, source_text), []
+                    )
+                    if _clean(candidate.get("chapter_id") or chapter_id) == _clean(chapter_id)
+                ]
+                if len(candidates) == 1:
+                    matched = candidates[0]
+                    if not _clean(matched.get("passage_id")):
+                        return None, "matches a source span that has no stable current Passage ID"
+                    return matched, "rebased"
+                if len(candidates) > 1:
+                    return None, "the uniquely located text maps to more than one current passage; automatic rebasing is ambiguous"
+                return None, "the exact text occurs once, but it does not match one complete current passage boundary"
+
+            return None, (
+                "does not match the active chapter's exact source text at its recorded offsets, "
+                "and no unique exact-text reanchor was found (the original source text is no longer present)"
+            )
+
+        # Without the active chapter text there is no safe way to search for a
+        # relocated passage. Retain the legacy strict revision/offset behaviour.
+        if row_revision != _clean(chapter_revision):
+            return None, "references a different chapter revision"
+        if start_ref < 0 or end_ref <= start_ref:
+            return None, "has invalid source text or absolute offsets"
         if current is not None:
             try:
                 exact_current = (
@@ -1844,26 +1917,17 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
                 exact_current = False
             if exact_current:
                 return current, ""
-            # Passage IDs may be reused by a refreshed classifier. Do not trust
-            # that ID when its current row points at another source span; continue
-            # to the exact chapter/text/offset lookup below and rebase only if it
-            # identifies one unique current passage.
-
         candidates = current_by_span_text.get((start_ref, end_ref, source_text), [])
         candidates = [
             candidate for candidate in candidates
             if _clean(candidate.get("chapter_id") or chapter_id) == _clean(chapter_id)
         ]
         if len(candidates) == 1:
-            current = candidates[0]
-            current_id = _clean(current.get("passage_id"))
-            if not current_id:
-                return None, "matches a source span that has no stable current Passage ID"
-            return current, "rebased"
+            return candidates[0], "rebased"
         if len(candidates) > 1:
             return None, "matches more than one current passage at the same source offsets; automatic rebasing is ambiguous"
         if current is not None:
-            return None, "has a current Passage ID for a different source span and no unique exact source-text/offset match exists"
+            return None, "has a current Passage ID for a different source span and no exact source-text match exists"
         return None, "no current passage has the same exact source text and offsets"
 
     seen_source_ids = set()
@@ -2150,8 +2214,8 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
             continue
         source_pid = _clean(row.get("Passage ID"))
         # Do not fall back to Passage ID alone. A row may carry a current-looking
-        # ID while failing its exact chapter/revision/offset/source-text match.
-        # Only rows admitted by resolve_workbook_passage() may create assignments.
+        # ID while failing its exact chapter and source-span checks. Only rows
+        # admitted by resolve_workbook_passage() may create assignments.
         pid = workbook_source_to_current.get(source_pid, "")
         if not pid:
             # The mapping failure is recorded during the preflight pass above.
@@ -2164,8 +2228,8 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         if not current:
             issues.append("Current passage %s disappeared during workbook preflight." % pid)
             continue
-        # resolve_workbook_passage() already verified chapter, revision, exact
-        # source text and absolute offsets before the row reached this loop.
+        # resolve_workbook_passage() already verified the stable chapter identity,
+        # exact source text and one complete current passage boundary.
         workbook_type = _clean(row.get("Passage Type")).casefold()
         source_is_narration = _key(current.get("kind")) == "narration"
         row_issue_count_before = len(issues)
@@ -2837,15 +2901,19 @@ def plan_complete_book_character_workbook_import(
             raise ValueError("A Dialogue Split Corrections row references an unknown chapter.")
         split_rows_by_chapter[chapter_id].append(row)
 
-    # Identify chapters whose exported identity and complete source context still
-    # match. Passage-level matching below remains exact; this book-level check only
-    # decides whether a chapter is eligible to participate in the import at all.
+    # Stable chapter identity is a hard boundary. A changed chapter body is
+    # not, by itself, a reason to discard every GPT assignment in that chapter:
+    # the passage-level resolver below may still prove an exact, unique source
+    # match inside the active chapter. Record body drift for diagnostics and keep
+    # it out of the broad Third Person fallback signal until individual rows pass.
     chapter_source_issues = {}
+    chapter_source_changes = {}
     source_compatible_chapter_ids = set()
     for reference in references:
         chapter_id = _clean(reference.get("chapter_id"))
         active = current_by_id[chapter_id]
-        reasons = []
+        identity_reasons = []
+        source_reasons = []
         try:
             identity_matches = (
                 int(active.get("chapter_number") or 0) == int(reference["chapter_number"])
@@ -2854,14 +2922,16 @@ def plan_complete_book_character_workbook_import(
         except (TypeError, ValueError, OverflowError):
             identity_matches = False
         if not identity_matches:
-            reasons.append("chapter number or title changed")
+            identity_reasons.append("chapter number or title changed")
         active_text = str(active.get("text") or "")
         if sha256(active_text.encode("utf-8")).hexdigest() != _clean(reference.get("context_sha256")):
-            reasons.append("complete source text changed")
+            source_reasons.append("complete source text changed")
         if len(re.findall(r"\S+", active_text)) != int(reference.get("word_count") or 0):
-            reasons.append("source word count changed")
-        if reasons:
-            chapter_source_issues[chapter_id] = reasons
+            source_reasons.append("source word count changed")
+        if identity_reasons:
+            chapter_source_issues[chapter_id] = identity_reasons
+        elif source_reasons:
+            chapter_source_changes[chapter_id] = source_reasons
         else:
             source_compatible_chapter_ids.add(chapter_id)
 
@@ -2927,11 +2997,25 @@ def plan_complete_book_character_workbook_import(
             })
             continue
 
+        if chapter_id in chapter_source_changes:
+            reasons = ", ".join(chapter_source_changes[chapter_id])
+            issues.append(
+                "Chapter %s (%s) complete source text changed after export (%s). "
+                "The chapter is not whole-source verified: only rows that map to one exact, unique current passage "
+                "may be included in an explicitly confirmed partial import. Unmatched or ambiguous workbook rows are excluded."
+                % (
+                    reference["chapter_number"],
+                    _clean(reference.get("chapter_title")) or "Untitled",
+                    reasons,
+                )
+            )
+
         passages = list(active.get("current_passages") or [])
         assignments = list(active.get("current_assignments") or [])
-        # Passage IDs/counts can change when dialogue classification is corrected.
-        # The complete source text and stable chapter identity were verified above;
-        # every workbook row is then rebased only by its unique exact text + span.
+        # Passage IDs, offsets and even surrounding chapter text can change.
+        # Every assignment is still required to match one exact complete passage
+        # at a unique location in this stable chapter; no fuzzy or partial mapping
+        # is accepted by the row-level resolver.
         active_text = str(active.get("text") or "")
         active_number = int(active.get("chapter_number") or reference["chapter_number"])
         active_title = _clean(active.get("chapter_title"))
@@ -3018,7 +3102,10 @@ def plan_complete_book_character_workbook_import(
             "chapter_revision": active_revision,
             "passage_count": len(passages),
             "assignments": [],
-            "source_verified": True,
+            "source_verified": not bool(chapter_source_changes.get(chapter_id)),
+            "source_text_changed": bool(chapter_source_changes.get(chapter_id)),
+            "source_change_reasons": list(chapter_source_changes.get(chapter_id) or []),
+            "passage_matching": "exact_unique_source_spans",
         }
         for assignment in plan.get("assignments") or []:
             imported = dict(assignment)
@@ -3045,7 +3132,7 @@ def plan_complete_book_character_workbook_import(
     # A partial import must not create identities whose only source support lies
     # in excluded chapters. Use exact-mapped speaker rows, including unchanged
     # manual assignments where the planner correctly has no new assignment delta.
-    if chapter_source_issues:
+    if chapter_source_issues or chapter_source_changes:
         verified_workbook_passage_ids = {
             _clean(mapping.get("workbook_passage_id"))
             for mapping in passage_mappings
@@ -3112,6 +3199,7 @@ def plan_complete_book_character_workbook_import(
         "narration_reclassifications": len(passage_reclassifications),
         "characters_in_register": len(identity_plan),
         "chapters": len(chapter_plans),
+        "chapters_with_source_changes": len(chapter_source_changes),
         "unresolved_dialogue_passages": sum("no confirmed character assignment" in issue for issue in issues),
         "saved_assignments_replaced": len(superseded_assignments),
         "passage_reclassifications": len(passage_reclassifications),
@@ -3212,6 +3300,7 @@ def character_workbook_assignment_diagnostics(document: dict, plan: dict | None 
         "speaker_rows_unmapped": max(0, len(speaker_rows) - len(mapped_speaker_rows)),
         "verified_dialogue_assignments": len(assignments),
         "existing_saved_assignments_preserved": len(plan.get("preserved_assignments") or []),
+        "source_passages_reanchored": len(plan.get("passage_rebases") or []),
         "verified_speaker_attributions_total": len(assignments) + len(plan.get("preserved_assignments") or []),
         "third_person_assignments": sum(
             1 for row in assignments
