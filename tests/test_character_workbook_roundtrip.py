@@ -3615,3 +3615,63 @@ class CharacterWorkbookUniqueTextReanchorTests(unittest.TestCase):
             "does not match one complete current passage boundary" in issue
             for issue in plan["issues"]
         ))
+
+
+    def test_complete_book_reanchors_exact_passages_when_chapter_text_changes_elsewhere(self):
+        with tempfile.TemporaryDirectory(prefix="ryu-changed-chapter-reanchor-") as tmp:
+            fixture = CharacterWorkbookRoundTripTests()
+            _path, chapters, _passages, document = fixture._complete_book_fixture(Path(tmp))
+            document["characters"] = [{
+                "full_name": "Ruija", "aliases": [], "version": "",
+                "notes": "Speaker identity supplied by the completed workbook.",
+                "included_in_book": True,
+            }]
+            for row in document["dialogue_rows"]:
+                if str(row.get("Passage Type") or "").casefold() == "dialogue":
+                    row["GPT Assigned Character"] = "Ruija"
+                    row["GPT Confidence (0–1)"] = "0.97"
+
+            chapter = chapters[0]
+            prefix = "A newly inserted paragraph before the existing dialogue.\n"
+            chapter["text"] = prefix + chapter["text"]
+            chapter["chapter_revision"] = "revision-after-source-edit"
+            for index, passage in enumerate(chapter["current_passages"], 1):
+                passage["start"] = int(passage["start"]) + len(prefix)
+                passage["end"] = int(passage["end"]) + len(prefix)
+                passage["passage_id"] = "resegmented-" + str(passage["passage_id"])
+                passage["chapter_revision"] = chapter["chapter_revision"]
+
+            plan = plan_complete_book_character_workbook_import(
+                document,
+                series="Silver Archive",
+                book_title="The Silver Archive",
+                registry_rows=[],
+                project_characters=[],
+                current_chapters=chapters,
+            )
+
+            self.assertTrue(plan["ready"], plan["issues"])
+            self.assertEqual(plan["summary"]["chapters_with_source_changes"], 1)
+            changed_chapter = next(
+                row for row in plan["chapter_assignments"]
+                if row["chapter_id"] == "chapter-001"
+            )
+            self.assertFalse(changed_chapter["source_verified"])
+            self.assertTrue(changed_chapter["source_text_changed"])
+            self.assertEqual(changed_chapter["passage_matching"], "exact_unique_source_spans")
+
+            dialogue_assignment = next(
+                row for row in plan["assignments"]
+                if row["chapter_id"] == "chapter-001"
+                and row["text"] == "“Mira, listen!”"
+            )
+            self.assertEqual(dialogue_assignment["passage_id"], "resegmented-p1-dialogue")
+            self.assertEqual(dialogue_assignment["speaker"], "Ruija")
+            self.assertEqual(dialogue_assignment["start"], len(prefix))
+
+            current_ids = {row["passage_id"] for row in chapter["current_passages"]}
+            self.assertTrue(current_ids.issuperset(
+                row["current_passage_id"]
+                for row in plan["passage_mappings"]
+                if row["chapter_id"] == "chapter-001"
+            ))
