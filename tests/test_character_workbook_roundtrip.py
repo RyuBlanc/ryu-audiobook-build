@@ -3675,3 +3675,59 @@ class CharacterWorkbookUniqueTextReanchorTests(unittest.TestCase):
                 for row in plan["passage_mappings"]
                 if row["chapter_id"] == "chapter-001"
             ))
+
+
+    def test_unique_exact_reanchor_accepts_old_row_revision_with_current_exact_boundary(self):
+        dialogue = "“Ruija, wait!”"
+        source_text = "A short lead-in. " + dialogue + " A short ending."
+        start = source_text.index(dialogue)
+        end = start + len(dialogue)
+        active_revision = "active-revision"
+        document = {
+            "schema_version": 1,
+            "info": {
+                "Series Name": "Silver Archive",
+                "Book Title": "The Silver Archive",
+                "Chapter ID": "chapter-001",
+                "Chapter Revision": active_revision,
+            },
+            "_active_chapter_text": source_text,
+            "characters": [{
+                "full_name": "Ruija", "aliases": [], "version": "",
+                "notes": "", "included_in_book": True,
+            }],
+            "dialogue_rows": [{
+                "Passage ID": "retired-dialogue-id",
+                "Chapter ID": "chapter-001",
+                "Chapter Revision (Reference)": "old-row-revision",
+                "Passage Type": "Dialogue",
+                "Dialogue Text": dialogue,
+                "GPT Assigned Character": "Ruija",
+                "GPT Confidence (0–1)": "0.97",
+                "Start (Reference)": start + 1,
+                "End (Reference)": end + 1,
+            }],
+        }
+        passages = [{
+            "passage_id": "current-dialogue-id",
+            "chapter_id": "chapter-001",
+            "chapter_number": 1,
+            "chapter_title": "The Opening",
+            "chapter_revision": active_revision,
+            "start": start,
+            "end": end,
+            "text": dialogue,
+            "kind": "character_dialogue",
+        }]
+
+        plan = plan_character_workbook_import(
+            document, series="Silver Archive", book_title="The Silver Archive",
+            registry_rows=[], project_characters=[], chapter_id="chapter-001",
+            chapter_revision=active_revision, current_passages=passages,
+            current_assignments=[],
+        )
+
+        self.assertTrue(plan["ready"], plan["issues"])
+        self.assertEqual(plan["assignments"][0]["passage_id"], "current-dialogue-id")
+        self.assertEqual(plan["assignments"][0]["speaker"], "Ruija")
+        self.assertEqual(plan["passage_rebases"][0]["workbook_passage_id"], "retired-dialogue-id")
