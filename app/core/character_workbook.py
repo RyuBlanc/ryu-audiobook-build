@@ -3300,6 +3300,7 @@ def character_workbook_assignment_diagnostics(document: dict, plan: dict | None 
         "speaker_rows_unmapped": max(0, len(speaker_rows) - len(mapped_speaker_rows)),
         "verified_dialogue_assignments": len(assignments),
         "existing_saved_assignments_preserved": len(plan.get("preserved_assignments") or []),
+        "source_passages_reanchored": len(plan.get("passage_rebases") or []),
         "verified_speaker_attributions_total": len(assignments) + len(plan.get("preserved_assignments") or []),
         "third_person_assignments": sum(
             1 for row in assignments
