@@ -2278,7 +2278,7 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
             self.assertTrue(any("could not be safely matched" in issue for issue in plan["issues"]))
             self.assertTrue(any("missing from the workbook" in issue for issue in plan["issues"]))
 
-    def test_complete_book_import_skips_changed_chapter_and_keeps_only_verified_chapter_work(self):
+    def test_complete_book_import_reanchors_exact_rows_in_changed_chapter_and_requires_partial_consent(self):
         with tempfile.TemporaryDirectory() as tmp:
             _path, chapters, _passages, document = self._complete_book_fixture(Path(tmp))
             document["characters"] = [
@@ -2311,28 +2311,31 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
             )
             diagnostics = character_workbook_assignment_diagnostics(document, plan)
 
-            self.assertFalse(plan["ready"])
+            self.assertFalse(plan["ready"], plan["issues"])
             self.assertTrue(plan["partial_ready"])
             self.assertEqual(
                 [(row["chapter_id"], row["speaker"]) for row in plan["assignments"]],
-                [("chapter-001", "Mira")],
+                [("chapter-001", "Mira"), ("chapter-002", "Ren")],
+                "An exact unique dialogue passage in a changed chapter remains eligible for explicit partial import.",
             )
             self.assertEqual(
                 [row["canonical_name"] for row in plan["characters"]],
-                ["Mira"],
-                "A character supported only by the excluded chapter must not be imported.",
+                ["Mira", "Ren"],
+                "Only identities supported by exact mapped speaker rows may be reconciled.",
             )
-            skipped = next(row for row in plan["chapter_assignments"] if row["chapter_id"] == "chapter-002")
-            self.assertFalse(skipped["source_verified"])
-            self.assertEqual(skipped["assignments"], [])
+            changed_chapter = next(row for row in plan["chapter_assignments"] if row["chapter_id"] == "chapter-002")
+            self.assertFalse(changed_chapter["source_verified"])
+            self.assertTrue(changed_chapter["source_text_changed"])
+            self.assertEqual(len(changed_chapter["assignments"]), 1)
             self.assertEqual(diagnostics["source_mismatch_issue_count"], 1)
             self.assertTrue(any(
                 "Chapter 2" in issue and "complete source text changed" in issue
                 and "excluded" in issue
+                and "exact, unique current passage" in issue
                 for issue in plan["issues"]
             ))
 
-    def test_refreshed_real_complete_book_xlsx_skips_changed_chapter_and_keeps_verified_speakers(self):
+    def test_refreshed_real_complete_book_xlsx_reanchors_exact_speakers_in_changed_chapter(self):
         with tempfile.TemporaryDirectory() as tmp:
             _path, chapters, passages, document = self._complete_book_fixture(Path(tmp))
             document["characters"] = [
@@ -2395,25 +2398,27 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
                 current_chapters=active_chapters,
             )
 
-            self.assertFalse(plan["ready"])
+            self.assertFalse(plan["ready"], plan["issues"])
             self.assertTrue(plan["partial_ready"])
             self.assertEqual(
                 [(row["chapter_id"], row["speaker"]) for row in plan["assignments"]],
-                [("chapter-001", "Mira")],
+                [("chapter-001", "Mira"), ("chapter-002", "Ren")],
             )
             self.assertEqual(
                 [row["canonical_name"] for row in plan["characters"]],
-                ["Mira"],
+                ["Mira", "Ren"],
             )
-            skipped = next(
+            changed_chapter = next(
                 row for row in plan["chapter_assignments"] if row["chapter_id"] == "chapter-002"
             )
-            self.assertFalse(skipped["source_verified"])
-            self.assertEqual(skipped["assignments"], [])
+            self.assertFalse(changed_chapter["source_verified"])
+            self.assertTrue(changed_chapter["source_text_changed"])
+            self.assertEqual(len(changed_chapter["assignments"]), 1)
             self.assertTrue(any(
                 "Chapter 2" in issue
                 and "complete source text changed" in issue
                 and "excluded" in issue
+                and "exact, unique current passage" in issue
                 for issue in plan["issues"]
             ))
 
