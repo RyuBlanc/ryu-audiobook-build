@@ -4695,6 +4695,7 @@
       ? '<button type="button" class="btn" data-workbook-import-partial>Import verified entries · ' +
         Number(partialSummary.dialogue_assignments || 0) + ' new assignments · ' +
         preservedAssignments + ' existing assignments preserved · ' +
+        sourcePassagesReanchored + ' source passages reanchored · ' +
         Number(partialSummary.narration_reclassifications || 0) + ' narration reclassifications · ' +
         Number(partialSummary.characters || 0) + ' identities</button>'
       : '';
