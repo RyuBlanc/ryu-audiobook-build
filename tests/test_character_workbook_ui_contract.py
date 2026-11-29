@@ -39,8 +39,10 @@ class CharacterWorkbookUiContractTests(unittest.TestCase):
         for command, handler in {
             "character.workbook.prompt.copy": "_character_workbook_prompt_copy",
             "character.workbook.export": "_character_workbook_export",
-            "character.workbook.import.preview": "_character_workbook_import_preview",
-            "character.workbook.import.commit": "_character_workbook_import_commit",
+            "character.workbook.import.preview": "_character_workbook_import_preview_start",
+            "character.workbook.import.commit": "_character_workbook_import_commit_start",
+            "character.workbook.import.task.get": "_character_workbook_import_task_get",
+            "character.workbook.refresh.save": "_character_workbook_refresh_save",
         }.items():
             self.assertIn(f'"{command}": self.{handler}', self.host)
             self.assertIn(f'"{command}": True', self.host)
@@ -91,8 +93,13 @@ class CharacterWorkbookUiContractTests(unittest.TestCase):
         self.assertIn("document.body.style.overflow = 'hidden'", self.adapter)
         self.assertIn("data-workbook-review-assign", self.adapter)
         self.assertIn("data-workbook-import-partial", self.adapter)
-        self.assertIn("Assign the GPT characters", self.adapter)
+        self.assertIn("Import verified entries", self.adapter)
         self.assertIn("verifiedAssignments > 0", self.adapter)
+        self.assertIn("preservedAssignments > 0", self.adapter)
+        self.assertIn("Existing assignments preserved", self.adapter)
+        self.assertIn("runCharacterWorkbookTask", self.adapter)
+        self.assertIn("character.workbook.import.task.get", self.adapter)
+        self.assertIn("character.workbook.refresh.save", self.adapter)
         self.assertIn("verifiedNarrationReclassifications > 0", self.adapter)
         self.assertIn("GPT Proposed Passage Type", self.workbook)
         self.assertIn("Only Narration may be proposed for an original Dialogue row.", self.workbook)
@@ -105,7 +112,7 @@ class CharacterWorkbookUiContractTests(unittest.TestCase):
         self.assertIn("character_workbook_assignment_diagnostics(document, plan)", self.host)
         self.assertIn('"assignment_diagnostics": assignment_diagnostics', self.host)
         self.assertIn("def character_workbook_assignment_diagnostics(", self.workbook)
-        self.assertIn("partial_ready = bool(assignments)", self.workbook)
+        self.assertIn("partial_ready = bool(assignments or preserved_assignments or passage_reclassifications)", self.workbook)
         self.assertIn("data-workbook-review-confirm-speakers", self.adapter)
         self.assertIn("data-workbook-review-speaker-set", self.adapter)
         self.assertIn("preserve_existing_manual", self.adapter)
@@ -431,7 +438,7 @@ class CharacterWorkbookUiContractTests(unittest.TestCase):
             self.assertIs(save_dialog.call_args.args[0], window)
             self.assertIsInstance(save_dialog.call_args.args[0], QMainWindow)
 
-    def test_workbook_import_preview_dispatch_uses_window_parent_and_returns_review_plan(self):
+    def test_workbook_import_preview_dispatch_returns_live_background_task(self):
         with tempfile.TemporaryDirectory(prefix="ryu-workbook-import-dialog-") as temp:
             source = Path(temp) / "GPT_Completed_Book.xlsx"
             source.write_bytes(b"workbook-fixture")
@@ -443,14 +450,18 @@ class CharacterWorkbookUiContractTests(unittest.TestCase):
             chapter = SimpleNamespace(number=1, title="Chapter 1")
             document = {
                 "sha256": "fixture-sha256",
+                "schema_version": 2,
                 "info": {"Export ID": "fixture-export-id"},
                 "dialogue_rows": [],
+                "characters": [],
             }
             plan = {
                 "ready": True,
+                "partial_ready": False,
                 "issues": [],
                 "summary": {"matched_characters": 1, "dialogue_assignments": 1},
                 "assignments": [{"speaker": "Mira", "chapter_number": 1}],
+                "preserved_assignments": [],
                 "characters": [{
                     "canonical_name": "Mira",
                     "identity_variant": "",
@@ -464,22 +475,47 @@ class CharacterWorkbookUiContractTests(unittest.TestCase):
                 "chapter_assignments": [],
             }
             bridge._active_project = lambda: project
-            bridge._character_workbook_import_plan = lambda _project, _document: ({}, "Test Series", chapter, plan)
+            bridge._character_workbook_import_plan = (
+                lambda _project, _document, progress_callback=None:
+                ({}, "Test Series", chapter, plan)
+            )
+            workers = []
+
+            class DeferredThread:
+                def __init__(self, *, target, daemon=None, name=None):
+                    self.target = target
+                    self.daemon = daemon
+                    self.name = name
+                def start(self):
+                    workers.append(self)
+
             with (
                 patch.object(
                     host.QFileDialog, "getOpenFileName",
                     return_value=(str(source), "Excel Workbook (*.xlsx)"),
                 ) as open_dialog,
                 patch.object(host, "read_character_workbook", return_value=document),
+                patch.object(host.threading, "Thread", DeferredThread),
             ):
                 response = json.loads(bridge.dispatch("character.workbook.import.preview", "{}"))
+                self.assertTrue(response.get("success"), response)
+                self.assertTrue(response["data"]["background"])
+                self.assertEqual(len(workers), 1)
+                task_id = response["data"]["job_id"]
+                before = bridge._character_workbook_import_task_get({"job_id": task_id})
+                self.assertEqual(before["state"], "running")
+                self.assertEqual(before["progress"], 2)
 
-            self.assertTrue(response.get("success"), response)
-            self.assertTrue(response["data"]["ready"])
-            self.assertEqual(response["data"]["scope"], "book")
-            self.assertEqual(response["data"]["assignment_summary"][0]["canonical_name"], "Mira")
-            self.assertIs(open_dialog.call_args.args[0], window)
-            self.assertIsInstance(open_dialog.call_args.args[0], QMainWindow)
+                workers[0].target()
+
+                task = bridge._character_workbook_import_task_get({"job_id": task_id})
+                self.assertEqual(task["state"], "completed")
+                self.assertEqual(task["progress"], 100)
+                self.assertTrue(task["result"]["ready"])
+                self.assertEqual(task["result"]["scope"], "book")
+                self.assertEqual(task["result"]["assignment_summary"][0]["canonical_name"], "Mira")
+                self.assertIs(open_dialog.call_args.args[0], window)
+                self.assertIsInstance(open_dialog.call_args.args[0], QMainWindow)
 
     def test_exact_mapped_workbook_chorus_can_be_confirmed_while_preserving_saved_manual_speaker(self):
         with tempfile.TemporaryDirectory(prefix="ryu-workbook-exact-chorus-") as temp:
@@ -592,12 +628,10 @@ class CharacterWorkbookUiContractTests(unittest.TestCase):
                 patch.object(host, "read_character_workbook", return_value=document),
                 patch.object(host, "list_reusable_characters", return_value=[]),
             ):
-                response = json.loads(
-                    bridge.dispatch("character.workbook.import.preview", "{}")
-                )
+                preview = bridge._character_workbook_import_preview({})
 
-            self.assertTrue(response.get("success"), response)
-            review_items = response["data"]["review_items"]
+            self.assertTrue(preview.get("ready") is False)
+            review_items = preview["review_items"]
             self.assertEqual(len(review_items), 1)
             item = review_items[0]
             self.assertTrue(item["mapped_exact_speaker_row"])
@@ -623,7 +657,7 @@ class CharacterWorkbookUiContractTests(unittest.TestCase):
     def test_complete_book_workbook_uses_reliable_qt_file_dialogs_and_routes_by_button_id(self):
         self.assertIn("options=QFileDialog.Option.DontUseNativeDialog", self.host)
         self.assertIn("def _character_workbook_dialog_parent(self) -> QWidget | None:", self.host)
-        self.assertEqual(self.host.count("self._character_workbook_dialog_parent()"), 3)
+        self.assertEqual(self.host.count("self._character_workbook_dialog_parent()"), 4)
         self.assertNotIn('QFileDialog.getSaveFileName(\n            self, "Export Complete-Book', self.host)
         self.assertNotIn('QFileDialog.getOpenFileName(\n            self, "Import GPT Character', self.host)
         self.assertIn("original_resolved = original.resolve()", self.host)

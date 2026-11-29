@@ -1132,6 +1132,10 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
             )
             self.assertTrue(plan["ready"], plan["issues"])
             self.assertEqual(plan["assignments"], [])
+            self.assertEqual(len(plan["preserved_assignments"]), 1)
+            self.assertEqual(plan["preserved_assignments"][0]["speakers"], ["Mira"])
+            self.assertTrue(plan["preserved_assignments"][0]["protected"])
+            self.assertTrue(plan["partial_ready"])
 
     def test_import_plan_blocks_recovery_bin_identity_collisions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1355,6 +1359,71 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
                     target.writestr(item, data)
             with self.assertRaisesRegex(ValueError, "Source Correction History"):
                 read_character_workbook(damaged)
+
+    def test_complete_book_v2_reader_accepts_legacy_export_without_source_correction_history_sheet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original, _chapters, _passages, _document = self._complete_book_fixture(Path(tmp))
+            legacy = Path(tmp) / "legacy-v2-without-history.xlsx"
+            main_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+            rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+            package_ns = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+            with ZipFile(original, "r") as source, ZipFile(legacy, "w", ZIP_DEFLATED) as target:
+                workbook_xml = ET.fromstring(source.read("xl/workbook.xml"))
+                relationships_xml = ET.fromstring(source.read("xl/_rels/workbook.xml.rels"))
+                relationships = {
+                    item.get("Id"): item
+                    for item in relationships_xml.findall(package_ns + "Relationship")
+                }
+                sheet_targets = {}
+                for sheet in workbook_xml.findall(".//" + main_ns + "sheet"):
+                    relationship = relationships[sheet.get(rel_ns + "id")]
+                    sheet_target = relationship.get("Target").lstrip("/")
+                    if not sheet_target.startswith("xl/"):
+                        sheet_target = "xl/" + sheet_target
+                    sheet_targets[sheet.get("name")] = sheet_target
+
+                history_sheet = next(
+                    sheet for sheet in workbook_xml.findall(".//" + main_ns + "sheet")
+                    if sheet.get("name") == "Source Correction History"
+                )
+                history_relationship = relationships[history_sheet.get(rel_ns + "id")]
+                workbook_xml.find(".//" + main_ns + "sheets").remove(history_sheet)
+                relationships_xml.remove(history_relationship)
+
+                info_target = sheet_targets["Workbook Info"]
+                info_xml = ET.fromstring(source.read(info_target))
+                sheet_data = info_xml.find(".//" + main_ns + "sheetData")
+                # Early v2 workbooks had neither the GPT Prompt Version field nor
+                # an instruction referring to a Source Correction History sheet.
+                prompt_row = next(row for row in sheet_data.findall(main_ns + "row") if row.get("r") == "18")
+                sheet_data.remove(prompt_row)
+                instruction_row = next(row for row in sheet_data.findall(main_ns + "row") if row.get("r") == "19")
+                instruction_cell = next(cell for cell in instruction_row.findall(main_ns + "c") if cell.get("r") == "B19")
+                instruction_cell.clear()
+                instruction_cell.set("r", "B19")
+                instruction_cell.set("t", "inlineStr")
+                inline = ET.SubElement(instruction_cell, main_ns + "is")
+                ET.SubElement(inline, main_ns + "t").text = "Legacy complete-book workbook instructions."
+
+                for item in source.infolist():
+                    if item.filename == sheet_targets["Source Correction History"]:
+                        continue
+                    data = source.read(item.filename)
+                    if item.filename == "xl/workbook.xml":
+                        data = ET.tostring(workbook_xml, encoding="utf-8", xml_declaration=True)
+                    elif item.filename == "xl/_rels/workbook.xml.rels":
+                        data = ET.tostring(relationships_xml, encoding="utf-8", xml_declaration=True)
+                    elif item.filename == info_target:
+                        data = ET.tostring(info_xml, encoding="utf-8", xml_declaration=True)
+                    target.writestr(item, data)
+
+            document = read_character_workbook(legacy)
+            self.assertEqual(document["schema_version"], 2)
+            self.assertEqual(document["source_correction_history"], [])
+            self.assertEqual(len(document["chapter_references"]), 2)
+            self.assertNotIn("GPT Prompt Version", document["info"])
+            self.assertNotIn("Source Correction History", document["info"].get("Instructions", ""))
+            self.assertEqual(len(document["dialogue_rows"]), 4)
 
     def test_complete_book_v2_exports_all_chapters_context_passages_and_separate_series_reference(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3178,6 +3247,48 @@ class CharacterWorkbookRoundTripTests(unittest.TestCase):
         self.assertEqual([row["passage_id"] for row in plan["assignments"]], ["ps-mira"])
         self.assertEqual([row["canonical_name"] for row in plan["characters"]], ["Mira"])
         self.assertGreaterEqual(plan["partial_summary"]["skipped_issues"], 1)
+
+    def test_complete_book_partial_plan_can_retain_exact_saved_assignments_without_rewriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, chapters, _passages, document = self._complete_book_fixture(Path(tmp))
+            document["characters"] = [{
+                "full_name": "Mira", "aliases": ["Captain Mira"], "version": "",
+                "notes": "Confirmed in the book.", "included_in_book": True,
+            }]
+            p1_row = next(row for row in document["dialogue_rows"] if row["Passage ID"] == "p1-dialogue")
+            p1_row["GPT Assigned Character"] = "Mira"
+            p1_row["GPT Confidence (0–1)"] = "0.98"
+            p2_row = next(row for row in document["dialogue_rows"] if row["Passage ID"] == "p2-dialogue")
+            p2_row["GPT Assigned Character"] = "Mira"
+            p2_row["GPT Confidence (0–1)"] = "0.97"
+            p2_row["Dialogue Text"] = "This stale text is not the current source span."
+
+            p1_passage = next(row for row in chapters[0]["current_passages"] if row["passage_id"] == "p1-dialogue")
+            chapters[0]["current_assignments"] = [{
+                "passage_id": p1_passage["passage_id"],
+                "chapter_revision": p1_passage["chapter_revision"],
+                "start": p1_passage["start"], "end": p1_passage["end"],
+                "text": p1_passage["text"], "speaker": "Mira", "speakers": ["Mira"],
+                "source": "manual", "multi_speaker_mode": "single",
+                "series": "Silver Archive",
+            }]
+            progress = []
+            plan = plan_complete_book_character_workbook_import(
+                document, series="Silver Archive", book_title="The Silver Archive",
+                registry_rows=[], project_characters=[], current_chapters=chapters,
+                progress_callback=lambda value, stage, message: progress.append((value, stage, message)),
+            )
+            self.assertFalse(plan["ready"], plan["issues"])
+            self.assertTrue(plan["partial_ready"])
+            self.assertEqual(plan["assignments"], [])
+            self.assertEqual(len(plan["preserved_assignments"]), 1)
+            self.assertEqual(plan["preserved_assignments"][0]["passage_id"], "p1-dialogue")
+            self.assertEqual(plan["preserved_assignments"][0]["speakers"], ["Mira"])
+            self.assertEqual(plan["partial_summary"]["existing_assignments_preserved"], 1)
+            self.assertEqual(plan["summary"]["existing_assignments_preserved"], 1)
+            self.assertEqual(plan["summary"]["dialogue_assignments"], 0)
+            self.assertTrue(any("exact source text" in issue.casefold() for issue in plan["issues"]))
+            self.assertTrue(any(stage.startswith("Checking chapter") for _, stage, _ in progress))
 
     def test_complete_book_partial_plan_keeps_verified_chapter_assignments(self):
         with tempfile.TemporaryDirectory() as tmp:

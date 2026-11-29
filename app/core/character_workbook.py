@@ -1210,19 +1210,44 @@ def read_character_workbook(path):
     if workbook_version == 2:
         if info.get("Export Scope") != "complete_book":
             raise ValueError("Version 2 Character Studio workbooks must use the complete-book export scope.")
-        required_complete_book_sheets = {"Chapter Register", "Series Character Reference", "Source Correction History"}
+        required_complete_book_sheets = {"Chapter Register", "Series Character Reference"}
         if not required_complete_book_sheets.issubset(sheets):
             raise ValueError(
-                "The complete-book workbook is missing its Chapter Register, Series Character Reference, "
-                "or Source Correction History sheet. Restore the exported sheets or export a fresh workbook; "
-                "correction history will not be silently discarded."
+                "The complete-book workbook is missing its Chapter Register or Series Character Reference sheet. "
+                "Restore the exported reference sheets before importing."
             )
-        history_headers = {_clean(value) for value in (sheets["Source Correction History"][0] if sheets["Source Correction History"] else [])}
         required_history_headers = {
             "Chapter ID", "Chapter Number", "Chapter Title",
             "Source Passage ID (Before Correction)", "Original Source Text",
             "User-Approved Source Text", "Correction Reason", "Applied At",
         }
+        if "Source Correction History" not in sheets:
+            # Early v2 exports predate the source-correction-history worksheet.
+            # Accept only workbooks whose own metadata does not advertise that newer
+            # contract. A current workbook with a deleted history sheet must still
+            # fail closed rather than silently dropping approved correction examples.
+            legacy_info_rows = _records(sheets["Workbook Info"])
+            legacy_info = {
+                _clean(row.get("Field")): _clean(row.get("Value", ""))
+                for row in legacy_info_rows if _clean(row.get("Field"))
+            }
+            history_was_advertised = bool(
+                _clean(legacy_info.get("GPT Prompt Version"))
+                or "source correction history" in _clean(legacy_info.get("Instructions")).casefold()
+            )
+            if history_was_advertised:
+                raise ValueError(
+                    "The complete-book workbook references Source Correction History but that sheet is missing. "
+                    "Restore the exported sheet; correction history will not be silently discarded."
+                )
+            # No history existed in this legacy workbook schema. Provide an empty
+            # in-memory sheet so downstream parsing has one stable representation.
+            sheets["Source Correction History"] = [[
+                "Chapter ID", "Chapter Number", "Chapter Title",
+                "Source Passage ID (Before Correction)", "Original Source Text",
+                "User-Approved Source Text", "Correction Reason", "Applied At",
+            ]]
+        history_headers = {_clean(value) for value in (sheets["Source Correction History"][0] if sheets["Source Correction History"] else [])}
         if not required_history_headers.issubset(history_headers):
             raise ValueError("The Source Correction History sheet is missing required history columns; restore the exported headers before importing.")
         reference_headers = {_clean(value) for value in (sheets["Series Character Reference"][0] if sheets["Series Character Reference"] else [])}
@@ -1681,6 +1706,7 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         return matches[0] if len(matches) == 1 else None
 
     assignments, seen = [], set()
+    preserved_assignments = []
     superseded_assignments = {}
     workbook_rows = [row for row in (document.get("dialogue_rows") or []) if isinstance(row, dict)]
     workbook_row_by_id = {}
@@ -2620,6 +2646,16 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         manual_saved_speakers = []
         outsourced_speakers_to_add = []
         if old_names and not unresolved_old_names and old_keys == incoming_keys and old_mode == multi_mode:
+            # The current passage already carries this exact, verified identity set.
+            # Preserve it without writing over it, but surface it as retained work.
+            preserved_assignments.append({
+                "passage_id": pid, "chapter_id": _clean(chapter_id),
+                "start": start, "end": end,
+                "text": str(current.get("text") or ""),
+                "speakers": list(canonical_speakers),
+                "source": old_source or "manual",
+                "protected": old_source not in {"ai", "outsourced"},
+            })
             continue
         if old_names:
             if (
@@ -2706,15 +2742,17 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
     partial_summary = {
         "characters": len(planned),
         "dialogue_assignments": dialogue_assignment_count,
+        "existing_assignments_preserved": len(preserved_assignments),
         "narration_reclassifications": len(passage_reclassifications),
         "stale_assignments_to_retire": len(superseded_assignments),
         "text_corrections": len(text_corrections),
         "passage_reclassifications": len(passage_reclassifications),
         "skipped_issues": len(unique_issues),
     }
-    # A partial import must include a source-verified speaker assignment or
-    # Narration classification. Character Register entries alone are never enough.
-    partial_ready = bool(assignments)
+    # Existing exact saved attributions are valid retained work. Allow an
+    # explicitly partial import to reconcile the verified Character Register
+    # while preserving those unchanged assignments byte-for-byte.
+    partial_ready = bool(assignments or preserved_assignments or passage_reclassifications)
     return {
         "ready": not unique_issues,
         "partial_ready": partial_ready,
@@ -2722,6 +2760,7 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
         "issues": unique_issues,
         "characters": planned,
         "assignments": assignments,
+        "preserved_assignments": preserved_assignments,
         "superseded_assignments": list(superseded_assignments.values()),
         "passage_rebases": passage_rebases,
         "passage_mappings": passage_mappings,
@@ -2732,6 +2771,7 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
             "new_characters": sum(x["action"] == "create" for x in planned),
             "aliases_to_merge": sum(len(x.get("aliases_to_add", [])) for x in planned),
             "dialogue_assignments": dialogue_assignment_count,
+            "existing_assignments_preserved": len(preserved_assignments),
             "narration_reclassifications": len(passage_reclassifications),
             "third_person_assignments": sum(
                 1 for row in assignments
@@ -2753,7 +2793,7 @@ def plan_character_workbook_import(document, *, series, registry_rows, project_c
 
 def plan_complete_book_character_workbook_import(
     document, *, series, registry_rows, project_characters, current_chapters,
-    deleted_registry_rows=None, book_title="",
+    deleted_registry_rows=None, book_title="", progress_callback=None,
 ):
     """Preflight all chapter revisions, identity merges and assignments as one book plan."""
     info = document.get("info") or {}
@@ -2845,6 +2885,7 @@ def plan_complete_book_character_workbook_import(
         for chapter_id in source_compatible_chapter_ids
     )
     chapter_plans, issues = [], []
+    preserved_assignments = []
     superseded_assignments = []
     passage_rebases = []
     passage_mappings = []
@@ -2852,7 +2893,14 @@ def plan_complete_book_character_workbook_import(
     text_corrections = []
     identity_plan_json = None
     identity_plan = []
-    for reference in sorted(references, key=lambda item: (int(item["chapter_number"]), item["chapter_id"])):
+    ordered_references = sorted(references, key=lambda item: (int(item["chapter_number"]), item["chapter_id"]))
+    for reference_index, reference in enumerate(ordered_references, start=1):
+        if callable(progress_callback):
+            progress_callback(
+                20 + int(60 * (reference_index - 1) / max(1, len(ordered_references))),
+                "Checking chapter %s of %s" % (reference_index, len(ordered_references)),
+                "Verifying the complete source text, stable chapter identity and exact speaker passages for Chapter %s." % reference.get("chapter_number"),
+            )
         chapter_id = _clean(reference.get("chapter_id"))
         active = current_by_id[chapter_id]
         if chapter_id in chapter_source_issues:
@@ -2937,6 +2985,11 @@ def plan_complete_book_character_workbook_import(
         elif identity_plan_json != identity_json:
             issues.append("The character merge plan changed between chapters. Resolve the series identity conflict before importing.")
         issues.extend(plan.get("issues") or [])
+        for preserved in plan.get("preserved_assignments") or []:
+            item = dict(preserved)
+            item["chapter_id"] = chapter_id
+            item["chapter_number"] = active_number
+            preserved_assignments.append(item)
         for mapping in plan.get("passage_mappings") or []:
             item = dict(mapping)
             item["chapter_number"] = active_number
@@ -2981,8 +3034,11 @@ def plan_complete_book_character_workbook_import(
         "character merge plan changed between chapters" in issue.casefold()
         for issue in issues
     )
+    if callable(progress_callback):
+        progress_callback(82, "Combining verified chapters", "Combining exact source mappings, saved assignments and unresolved-row diagnostics.")
     if identity_plan_conflict:
         identity_plan = []
+        preserved_assignments = []
         superseded_assignments = []
         for chapter in chapter_plans:
             chapter["assignments"] = []
@@ -3037,20 +3093,22 @@ def plan_complete_book_character_workbook_import(
     partial_summary = {
         "characters": len(identity_plan),
         "dialogue_assignments": dialogue_assignment_count,
+        "existing_assignments_preserved": len(preserved_assignments),
         "narration_reclassifications": len(passage_reclassifications),
         "stale_assignments_to_retire": len(superseded_assignments),
         "text_corrections": len(text_corrections),
         "passage_reclassifications": len(passage_reclassifications),
         "skipped_issues": len(issues),
     }
-    # Do not offer a partial commit that only adds Character Register rows or
-    # source corrections while the dialogue assignments remain unresolved.
-    partial_ready = bool(assignments)
+    # Exact existing saved attributions count as retained verified work. This
+    # allows safe identity/alias reconciliation without rewriting those passages.
+    partial_ready = bool(assignments or preserved_assignments or passage_reclassifications)
     summary = {
         "matched_characters": sum(row.get("action") == "merge" for row in identity_plan),
         "new_characters": sum(row.get("action") == "create" for row in identity_plan),
         "aliases_to_merge": sum(len(row.get("aliases_to_add") or []) for row in identity_plan),
         "dialogue_assignments": dialogue_assignment_count,
+        "existing_assignments_preserved": len(preserved_assignments),
         "narration_reclassifications": len(passage_reclassifications),
         "characters_in_register": len(identity_plan),
         "chapters": len(chapter_plans),
@@ -3074,6 +3132,7 @@ def plan_complete_book_character_workbook_import(
         "chapter_assignments": chapter_plans,
         "characters": identity_plan,
         "assignments": assignments,
+        "preserved_assignments": preserved_assignments,
         "superseded_assignments": superseded_assignments,
         "passage_rebases": passage_rebases,
         "passage_mappings": passage_mappings,
@@ -3152,6 +3211,8 @@ def character_workbook_assignment_diagnostics(document: dict, plan: dict | None 
         "speaker_rows_exactly_mapped": len(mapped_speaker_rows),
         "speaker_rows_unmapped": max(0, len(speaker_rows) - len(mapped_speaker_rows)),
         "verified_dialogue_assignments": len(assignments),
+        "existing_saved_assignments_preserved": len(plan.get("preserved_assignments") or []),
+        "verified_speaker_attributions_total": len(assignments) + len(plan.get("preserved_assignments") or []),
         "third_person_assignments": sum(
             1 for row in assignments
             if any(_key(name) == "third person" for name in row.get("speakers", []))
@@ -3168,7 +3229,7 @@ def character_workbook_plan_fingerprint(plan: dict) -> str:
         raise ValueError("A valid character workbook plan is required.")
     reviewed = {
         key: plan.get(key)
-        for key in ("ready", "partial_ready", "partial_summary", "issues", "scope", "book_revision", "chapters", "chapter_assignments", "characters", "assignments", "superseded_assignments", "passage_rebases", "passage_mappings", "passage_reclassifications", "text_corrections", "summary")
+        for key in ("ready", "partial_ready", "partial_summary", "issues", "scope", "book_revision", "chapters", "chapter_assignments", "characters", "assignments", "preserved_assignments", "superseded_assignments", "passage_rebases", "passage_mappings", "passage_reclassifications", "text_corrections", "summary")
     }
     try:
         encoded = json.dumps(

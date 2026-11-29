@@ -529,6 +529,8 @@ class PremiumV2Bridge(QObject):
         # Serialize review-skip writes with the character-analysis worker's final
         # reconciliation so a click during a long analysis cannot be overwritten.
         self._character_review_state_lock = threading.RLock()
+        self._character_workbook_task_lock = threading.RLock()
+        self._character_workbook_tasks: dict[str, dict[str, Any]] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._history: dict[str, dict[str, Any]] = {}
         self._performance_history: list[dict[str, Any]] = []
@@ -620,8 +622,10 @@ class PremiumV2Bridge(QObject):
                 "character.analysis.status": self._character_analysis_status,
                 "character.workbook.prompt.copy": self._character_workbook_prompt_copy,
                 "character.workbook.export": self._character_workbook_export,
-                "character.workbook.import.preview": self._character_workbook_import_preview,
-                "character.workbook.import.commit": self._character_workbook_import_commit,
+                "character.workbook.import.preview": self._character_workbook_import_preview_start,
+                "character.workbook.import.commit": self._character_workbook_import_commit_start,
+                "character.workbook.import.task.get": self._character_workbook_import_task_get,
+                "character.workbook.refresh.save": self._character_workbook_refresh_save,
                 "character_library.list": self._character_library_list,
                 "character_library.deleted.list": self._character_library_deleted_list,
                 "character_library.restore": self._character_library_restore,
@@ -803,6 +807,8 @@ class PremiumV2Bridge(QObject):
             "character.workbook.export": True,
             "character.workbook.import.preview": True,
             "character.workbook.import.commit": True,
+            "character.workbook.import.task.get": True,
+            "character.workbook.refresh.save": True,
             "character_library.list": True,
             "character_library.deleted.list": True,
             "character_library.restore": True,
@@ -5760,7 +5766,7 @@ class PremiumV2Bridge(QObject):
             "series": series,
         }
 
-    def _character_workbook_import_plan(self, project, document: dict[str, Any]):
+    def _character_workbook_import_plan(self, project, document: dict[str, Any], progress_callback=None):
         info = document.get("info") or {}
         if int(document.get("schema_version") or 0) == 2:
             state, series, chapters = self._character_workbook_book_snapshot(project)
@@ -5772,6 +5778,7 @@ class PremiumV2Bridge(QObject):
                 current_chapters=chapters,
                 deleted_registry_rows=list_reusable_deleted_characters(),
                 book_title=str(getattr(project, "title", "") or ""),
+                progress_callback=progress_callback,
             )
             first_chapter = next(iter(project.chapters), None)
             return state, series, first_chapter, plan
@@ -5799,9 +5806,12 @@ class PremiumV2Bridge(QObject):
         return state, series, chapter, plan
 
     def _character_workbook_refresh_after_segmentation(
-        self, project, document: dict[str, Any], selected_path: str
+        self, project, document: dict[str, Any], selected_path: str, progress_callback=None
     ) -> dict[str, Any]:
-        """Save a refreshed workbook while retaining only exact unchanged GPT assignments."""
+        """Prepare a refreshed workbook in a worker; the GUI thread owns the Save dialog."""
+        progress = progress_callback if callable(progress_callback) else None
+        if progress:
+            progress(22, "Refreshing source passages", "Building a fresh workbook from the current book while retaining only exact unchanged GPT assignments.")
         state, series, book_chapters = self._character_workbook_book_snapshot(project)
         self._character_library_bootstrap()
         series_character_reference = [
@@ -5863,18 +5873,50 @@ class PremiumV2Bridge(QObject):
             chapters=book_chapters,
             passages=export_rows,
         )
+        if progress:
+            progress(96, "Refreshed workbook ready", "The original GPT workbook remains unchanged. Waiting to save a separate refreshed copy.")
 
-        original = Path(selected_path).expanduser()
-        default_name = "%s_Refreshed.xlsx" % original.stem
-        default_path = original.with_name(default_name)
+        original = Path(selected_path).expanduser().resolve()
+        default_path = original.with_name("%s_Refreshed.xlsx" % original.stem)
+        return {
+            "cancelled": False,
+            "refresh_pending": True,
+            "original_path": str(original),
+            "default_path": str(default_path),
+            "_workbook_bytes": workbook_bytes,
+            "series": series,
+            **summary,
+        }
+
+    def _character_workbook_refresh_save(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Save a worker-prepared refreshed workbook using a GUI-thread file dialog."""
+        task_id = str((payload or {}).get("task_id") or "").strip()
+        if not task_id:
+            raise ValueError("The refreshed workbook task ID is missing. Repeat the workbook check.")
+        with self._character_workbook_task_lock:
+            task = self._character_workbook_tasks.get(task_id)
+            result = task.get("result") if isinstance(task, dict) else None
+        if not isinstance(result, dict) or not result.get("refresh_pending"):
+            raise ValueError("The prepared refreshed workbook is no longer available. Repeat the workbook check.")
+        original = Path(str(result.get("original_path") or "")).expanduser()
+        workbook_bytes = result.get("_workbook_bytes")
+        if original.suffix.casefold() != ".xlsx" or not original.is_file():
+            raise ValueError("The original GPT workbook is no longer available. Select it again.")
+        if not isinstance(workbook_bytes, bytes) or not workbook_bytes or len(workbook_bytes) > 25 * 1024 * 1024:
+            raise ValueError("The refreshed workbook data is invalid or exceeds the supported 25 MB limit.")
+        default_path = str(result.get("default_path") or original.with_name(original.stem + "_Refreshed.xlsx"))
         destination_text, _ = QFileDialog.getSaveFileName(
             self._character_workbook_dialog_parent(),
             "Save Refreshed Complete-Book Character Workbook",
-            str(default_path),
+            default_path,
             "Excel Workbook (*.xlsx)",
             options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not destination_text:
+            with self._character_workbook_task_lock:
+                current = self._character_workbook_tasks.get(task_id)
+                if current is not None:
+                    current["result"] = None
             return {"cancelled": True}
         destination = Path(destination_text).expanduser()
         if destination.suffix.casefold() != ".xlsx":
@@ -5904,21 +5946,221 @@ class PremiumV2Bridge(QObject):
                 pass
             Path(temporary).unlink(missing_ok=True)
             raise
+        with self._character_workbook_task_lock:
+            current = self._character_workbook_tasks.get(task_id)
+            if current is not None:
+                current["result"] = None
         return {
-            "cancelled": False,
-            "refreshed": True,
+            "cancelled": False, "refreshed": True,
             "path": str(destination.resolve()),
-            "series": series,
-            **summary,
+            "series": str(result.get("series") or ""),
+            **{
+                key: result.get(key)
+                for key in (
+                    "exact_dialogue_rows_carried", "gpt_assignments_carried",
+                    "new_or_changed_dialogue_rows_for_review", "unresolved_dialogue_passages",
+                    "dialogue_rows_reclassified_as_narration",
+                    "proposed_narration_reclassifications",
+                    "character_register_entries_preserved", "chapter_count", "passage_count",
+                )
+            },
         }
+
+    def _queue_character_workbook_task(self, task_type: str, title: str, description: str, worker):
+        """Run workbook preflight/commit off the Qt bridge thread and publish live job progress."""
+        project = self._active_project()
+        with self._character_workbook_task_lock:
+            active = [
+                row for row in self._character_workbook_tasks.values()
+                if str(row.get("state") or "").casefold() in {"queued", "running"}
+            ]
+            if active:
+                raise RuntimeError("A Character Studio workbook operation is already running. Its progress is available in the current import window.")
+            job_id = self._new_job(
+                "character-workbook-import", title, description, project=project
+            )
+            self._character_workbook_tasks[job_id] = {
+                "job_id": job_id, "task_type": task_type, "state": "queued",
+                "progress": 0, "stage": "Queued", "message": "Waiting to start",
+                "result": None, "error": None, "updated_at": self._now(),
+            }
+        self._job_update(
+            job_id, state="running", started_at=self._now(), progress=2,
+            stage="Starting workbook operation",
+            message="The workbook is being processed in a background worker. The app remains responsive.",
+        )
+        with self._character_workbook_task_lock:
+            task = self._character_workbook_tasks[job_id]
+            task.update({
+                "state": "running", "progress": 2, "stage": "Starting workbook operation",
+                "message": "The workbook is being processed in a background worker. The app remains responsive.",
+                "updated_at": self._now(),
+            })
+
+        def report(progress_value: int | float, stage: str, message: str) -> None:
+            try:
+                progress = max(0, min(99, int(float(progress_value))))
+            except (TypeError, ValueError, OverflowError):
+                progress = 0
+            stage_text = str(stage or "Working").strip()[:120]
+            message_text = str(message or "Workbook operation is running.").strip()[:500]
+            with self._character_workbook_task_lock:
+                current = self._character_workbook_tasks.get(job_id)
+                if current is None or current.get("state") != "running":
+                    return
+                current.update({
+                    "progress": progress, "stage": stage_text,
+                    "message": message_text, "updated_at": self._now(),
+                })
+            self._job_update(
+                job_id, state="running", progress=progress,
+                stage=stage_text, message=message_text,
+            )
+
+        def run() -> None:
+            try:
+                result = worker(report)
+                if not isinstance(result, dict):
+                    raise RuntimeError("The workbook worker returned an invalid result.")
+                cancelled = bool(result.get("cancelled"))
+                final_state = "cancelled" if cancelled else "completed"
+                final_stage = "Workbook operation cancelled" if cancelled else "Workbook operation complete"
+                final_message = (
+                    "No workbook changes were committed." if cancelled
+                    else "The workbook result is ready. Review its status before continuing."
+                )
+                with self._character_workbook_task_lock:
+                    current = self._character_workbook_tasks.get(job_id)
+                    if current is not None:
+                        current.update({
+                            "state": final_state, "progress": 100,
+                            "stage": final_stage, "message": final_message,
+                            "result": result, "error": None, "updated_at": self._now(),
+                        })
+                self._job_update(
+                    job_id, state=final_state, progress=100,
+                    stage=final_stage, message=final_message,
+                    result={"task_id": job_id, "result_available": True, "task_type": task_type},
+                    error=None, recoverable=False,
+                )
+            except Exception as exc:
+                log.exception("Background Character Studio workbook %s failed", task_type)
+                error_message = str(exc) or "The workbook operation failed."
+                with self._character_workbook_task_lock:
+                    current = self._character_workbook_tasks.get(job_id)
+                    if current is not None:
+                        current.update({
+                            "state": "failed", "progress": 100,
+                            "stage": "Workbook operation failed",
+                            "message": "No success is being reported. Review the error and retry after resolving it.",
+                            "result": None, "error": error_message, "updated_at": self._now(),
+                        })
+                try:
+                    self._job_update(
+                        job_id, state="failed", progress=100,
+                        stage="Workbook operation failed",
+                        message="No success is being reported. Review the error and retry after resolving it.",
+                        error={"code": "character_workbook_operation_failed", "message": error_message},
+                        recoverable=True,
+                    )
+                except Exception:
+                    log.exception("Could not publish failed Character Studio workbook job %s", job_id)
+
+        try:
+            threading.Thread(
+                target=run, daemon=True, name="RyuCharacterWorkbook-" + task_type
+            ).start()
+        except Exception as exc:
+            with self._character_workbook_task_lock:
+                task = self._character_workbook_tasks.get(job_id)
+                if task is not None:
+                    task.update({
+                        "state": "failed", "progress": 100,
+                        "stage": "Could not start workbook worker",
+                        "message": str(exc), "error": str(exc), "updated_at": self._now(),
+                    })
+            self._job_update(
+                job_id, state="failed", progress=100,
+                stage="Could not start workbook worker",
+                message="The workbook was not processed.",
+                error={"code": "character_workbook_worker_start_failed", "message": str(exc)},
+                recoverable=True,
+            )
+        return {"background": True, "job_id": job_id, "task_type": task_type}
+
+    def _character_workbook_import_preview_start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Choose the workbook on the GUI thread, then queue all parsing and planning work."""
+        requested_path = str(payload.get("path") or "").strip() if isinstance(payload, dict) else ""
+        if requested_path:
+            selected_path = str(Path(requested_path).expanduser())
+            initial_selection = False
+        else:
+            selected_path, _ = QFileDialog.getOpenFileName(
+                self._character_workbook_dialog_parent(), "Import GPT Character Workbook",
+                str(Path.home()), "Excel Workbook (*.xlsx)",
+                options=QFileDialog.Option.DontUseNativeDialog,
+            )
+            if not selected_path:
+                return {"cancelled": True}
+            initial_selection = True
+        candidate = Path(selected_path).expanduser()
+        if not candidate.is_file() or candidate.suffix.casefold() != ".xlsx":
+            raise ValueError("Choose an existing completed Character Studio .xlsx workbook.")
+        worker_payload = {"path": str(candidate.resolve()), "_initial_selection": initial_selection}
+        return self._queue_character_workbook_task(
+            "preview", "Review GPT Character Workbook",
+            "Read the completed workbook, compare source passages and prepare a safe assignment review.",
+            lambda report: self._character_workbook_import_preview({
+                **worker_payload, "_progress_callback": report,
+            }),
+        )
+
+    def _character_workbook_import_commit_start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Queue a confirmed workbook commit so the UI bridge can continue repainting."""
+        worker_payload = dict(payload or {})
+        return self._queue_character_workbook_task(
+            "commit", "Import Verified GPT Character Entries",
+            "Revalidate the reviewed workbook and persist only its verified identities and source assignments.",
+            lambda report: self._character_workbook_import_commit({
+                **worker_payload, "_progress_callback": report,
+            }),
+        )
+
+    def _character_workbook_import_task_get(self, payload: dict[str, Any]) -> dict[str, Any]:
+        job_id = str((payload or {}).get("job_id") or "").strip()
+        if not job_id:
+            raise ValueError("A workbook task ID is required.")
+        with self._character_workbook_task_lock:
+            task = self._character_workbook_tasks.get(job_id)
+            if not isinstance(task, dict):
+                raise ValueError("The workbook task is no longer available in this app session.")
+            raw_result = task.get("result")
+            public_result = raw_result
+            if isinstance(raw_result, dict) and raw_result.get("refresh_pending"):
+                public_result = {
+                    key: value for key, value in raw_result.items()
+                    if key != "_workbook_bytes"
+                }
+                public_result["refresh_task_id"] = job_id
+            return {
+                "job_id": job_id, "task_type": task.get("task_type"),
+                "state": task.get("state"), "progress": task.get("progress", 0),
+                "stage": task.get("stage"), "message": task.get("message"),
+                "result": public_result, "error": task.get("error"),
+                "updated_at": task.get("updated_at"),
+            }
 
     def _character_workbook_import_preview(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Select or revalidate a GPT workbook without changing saved data."""
         requested_path = str(payload.get("path") or "").strip() if isinstance(payload, dict) else ""
+        initial_selection = bool(payload.get("_initial_selection")) if isinstance(payload, dict) else False
+        progress = payload.get("_progress_callback") if isinstance(payload, dict) and callable(payload.get("_progress_callback")) else None
+        if progress:
+            progress(4, "Reading workbook", "Opening the selected .xlsx file and validating its sheets and references.")
         if requested_path:
             candidate = Path(requested_path).expanduser()
             recorded_path = str(getattr(self, "_character_workbook_review_path", "") or "")
-            if not recorded_path or candidate.resolve() != Path(recorded_path).resolve():
+            if not initial_selection and (not recorded_path or candidate.resolve() != Path(recorded_path).resolve()):
                 raise ValueError("This workbook was not the file selected in the active review. Select it again from the file picker.")
             if not candidate.is_file() or candidate.suffix.casefold() != ".xlsx":
                 raise ValueError("The previously selected Character Studio workbook is no longer available. Select the completed .xlsx file again.")
@@ -5931,8 +6173,10 @@ class PremiumV2Bridge(QObject):
             if not selected_path:
                 return {"cancelled": True}
         document = read_character_workbook(selected_path)
+        if progress:
+            progress(12, "Workbook read", "%s passage rows and %s Character Register entries were read." % (len(document.get("dialogue_rows") or []), len(document.get("characters") or [])))
         project = self._active_project()
-        if requested_path:
+        if requested_path and not initial_selection:
             if document.get("sha256") != getattr(self, "_character_workbook_review_sha256", None):
                 raise ValueError("The selected workbook changed after the review began. Select it again and review the latest contents.")
             active_project_folder = getattr(project, "folder", None)
@@ -5949,16 +6193,29 @@ class PremiumV2Bridge(QObject):
             str(Path(active_project_folder).resolve()) if active_project_folder else ""
         )
         try:
-            state, series, chapter, plan = self._character_workbook_import_plan(project, document)
+            if progress:
+                progress(18, "Loading active book", "Reading current chapters, source text, passage boundaries and saved speaker assignments.")
+            if progress:
+                state, series, chapter, plan = self._character_workbook_import_plan(
+                    project, document, progress_callback=progress
+                )
+            else:
+                state, series, chapter, plan = self._character_workbook_import_plan(project, document)
         except ValueError as exc:
             if (
                 int(document.get("schema_version") or 0) == 2
                 and "segmentation changed after workbook export" in str(exc)
             ):
+                if progress:
+                    return self._character_workbook_refresh_after_segmentation(
+                        project, document, selected_path, progress_callback=progress
+                    )
                 return self._character_workbook_refresh_after_segmentation(
                     project, document, selected_path
                 )
             raise
+        if progress:
+            progress(86, "Preparing speaker review", "Grouping source-matched rows, preserved assignments and unresolved passages for review.")
         assignment_diagnostics = character_workbook_assignment_diagnostics(document, plan)
         if not plan["ready"]:
             if int(document.get("schema_version") or 0) == 2:
@@ -6014,10 +6271,15 @@ class PremiumV2Bridge(QObject):
             ]
             review_issues = [str(value) for value in (plan.get("issues") or [])]
             review_items = []
+            reviewed_passage_count = 0
+            total_review_passages = sum(len(row.get("current_passages") or []) for row in review_chapters)
             for active in review_chapters:
                 source_text = str(active.get("text") or "")
                 saved_rows = [row for row in (active.get("current_assignments") or []) if isinstance(row, dict)]
                 for passage in (active.get("current_passages") or []):
+                    reviewed_passage_count += 1
+                    if progress and (reviewed_passage_count == total_review_passages or reviewed_passage_count % 100 == 0):
+                        progress(86 + int(12 * reviewed_passage_count / max(1, total_review_passages)), "Preparing passage review", "Checked %s of %s current passages." % (reviewed_passage_count, total_review_passages))
                     if not isinstance(passage, dict):
                         continue
                     passage_id = str(passage.get("passage_id") or "").strip()
@@ -6389,6 +6651,8 @@ class PremiumV2Bridge(QObject):
                     "plan_sha256": character_workbook_plan_fingerprint(plan),
                     "partial_allowed": True,
                 }
+            if progress:
+                progress(99, "Review ready", "%s exact saved assignments are preserved; %s new assignment writes are available." % (assignment_diagnostics.get("existing_saved_assignments_preserved", 0), assignment_diagnostics.get("verified_dialogue_assignments", 0)))
             return {
                 "cancelled": False, "ready": False,
                 "partial_ready": bool(plan.get("partial_ready")),
@@ -6480,6 +6744,8 @@ class PremiumV2Bridge(QObject):
                     if not is_narrator_only_assignment(assignment)
                 ),
             }]
+        if progress:
+            progress(99, "Import preview ready", "Source, identity, assignment and confidence checks completed. Waiting for your confirmation.")
         return {
             "cancelled": False, "ready": True, "token": token,
             "path": str(Path(selected_path).expanduser().resolve()),
@@ -6515,6 +6781,7 @@ class PremiumV2Bridge(QObject):
     def _character_workbook_import_commit(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Commit the previewed workbook into the series registry, project cast and passage assignments."""
         with self._character_review_state_lock:
+            progress = payload.get("_progress_callback") if callable(payload.get("_progress_callback")) else None
             token = str(payload.get("token") or "").strip()
             sessions = getattr(self, "_character_workbook_import_sessions", {})
             session = sessions.pop(token, None) if isinstance(sessions, dict) else None
@@ -6524,10 +6791,20 @@ class PremiumV2Bridge(QObject):
             if str(Path(project.folder).resolve()) != session.get("project_folder"):
                 raise ValueError("The active book changed after preview. Reopen the workbook in the correct project.")
             path = Path(session.get("path") or "")
+            if progress:
+                progress(4, "Opening reviewed workbook", "Re-reading the original workbook before commit; saved book data is still unchanged.")
             document = read_character_workbook(path)
             if document["sha256"] != session.get("sha256"):
                 raise ValueError("The workbook changed after preview. Import it again to review the latest contents.")
-            state, series, chapter, plan = self._character_workbook_import_plan(project, document)
+            if progress:
+                progress(12, "Workbook unchanged", "Workbook SHA-256 matches the reviewed file. Verifying the latest identity and source mappings.")
+                progress(18, "Revalidating import plan", "Rechecking the saved Character Library, cast, voice links and exact passage mappings.")
+            if progress:
+                state, series, chapter, plan = self._character_workbook_import_plan(
+                    project, document, progress_callback=progress
+                )
+            else:
+                state, series, chapter, plan = self._character_workbook_import_plan(project, document)
             if not plan["ready"] and not (
                 payload.get("allow_partial") is True
                 and session.get("partial_allowed") is True
@@ -6544,6 +6821,8 @@ class PremiumV2Bridge(QObject):
                     "Review the updated merge plan before importing."
                 )
 
+            if progress:
+                progress(72, "Preparing safe commit", "The plan is unchanged. Creating rollback snapshots before writing identities or assignments.")
             library_path = Path(reusable_character_library_path())
             backup_paths = [
                 library_path, Path(project.folder) / "project.json",
@@ -6580,6 +6859,8 @@ class PremiumV2Bridge(QObject):
                     raise
 
             try:
+                if progress:
+                    progress(80, "Updating Character Library", "Merging verified identities and aliases while retaining existing voice-profile links.")
                 merged_library = merge_imported_character_records(series, plan["characters"], path=library_path)
                 cast = [dict(row) for row in (state.get("characters") or []) if isinstance(row, dict)]
                 default_series = self._project_series_name(project, state)
@@ -6954,6 +7235,8 @@ class PremiumV2Bridge(QObject):
                         ]
                     assignments_by_chapter[chapter_id] = remaining
 
+                if progress:
+                    progress(92, "Saving passage assignments", "Applying only verified new assignments and source corrections; protected manual assignments remain unchanged.")
                 for chapter_id, chapter_assignments in assignments_by_chapter.items():
                     target_chapter = active_chapters[chapter_id]
                     target_chapter.dialogue_assignments = sorted(
@@ -6962,6 +7245,8 @@ class PremiumV2Bridge(QObject):
                     )
                 state["characters"] = cast
                 state["modified_at"] = self._now()
+                if progress:
+                    progress(97, "Persisting import", "Writing the updated book and Character Library state with rollback protection.")
                 project.save()
                 save_state(project.folder, state)
             except Exception:
@@ -7005,6 +7290,7 @@ class PremiumV2Bridge(QObject):
                         if str(name or "").strip()
                     )
                 ),
+                "existing_assignments_preserved": len(plan.get("preserved_assignments") or []),
                 "narration_reclassifications": len(plan.get("passage_reclassifications") or []),
                 "saved_assignments_replaced": len(plan.get("superseded_assignments") or []),
                 "text_corrections_applied": text_corrections_applied,
