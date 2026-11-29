@@ -99,6 +99,7 @@ class CharacterWorkbookUiContractTests(unittest.TestCase):
         self.assertIn("Existing assignments preserved", self.adapter)
         self.assertIn("sourcePassagesReanchored", self.adapter)
         self.assertIn("Source passages reanchored: ", self.adapter)
+        self.assertIn("source passages reanchored ·", self.adapter)
         self.assertIn('"source_passages_reanchored": len(plan.get("passage_rebases") or [])', self.workbook)
         self.assertIn('"source_passages_reanchored": len(plan.get("passage_rebases") or [])', self.host)
         self.assertIn("runCharacterWorkbookTask", self.adapter)
