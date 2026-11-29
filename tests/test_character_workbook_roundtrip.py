@@ -3655,8 +3655,15 @@ class CharacterWorkbookUniqueTextReanchorTests(unittest.TestCase):
                 current_chapters=chapters,
             )
 
-            self.assertTrue(plan["ready"], plan["issues"])
+            self.assertFalse(plan["ready"], plan["issues"])
+            self.assertTrue(plan["partial_ready"])
             self.assertEqual(plan["summary"]["chapters_with_source_changes"], 1)
+            self.assertTrue(any(
+                "Chapter 1" in issue
+                and "complete source text changed" in issue
+                and "explicitly confirmed partial import" in issue
+                for issue in plan["issues"]
+            ))
             changed_chapter = next(
                 row for row in plan["chapter_assignments"]
                 if row["chapter_id"] == "chapter-001"
